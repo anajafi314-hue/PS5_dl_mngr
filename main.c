@@ -1,5 +1,5 @@
 /*
- * PS5 Download Manager Payload - Final Version
+ * PS5 Download Manager Payload - Optimized Final Version
  * Target: PlayStation 5 (FreeBSD / Prospero), ps5-payload-dev/sdk
  */
 
@@ -57,7 +57,6 @@ static void dlm_log(const char *fmt, ...) {
     pthread_mutex_unlock(&g_log_mutex);
 }
 
-/* Only major events trigger a PS5 notification (startup, download start/complete/error) */
 static void ps5_notify(const char *fmt, ...) {
     notify_request_t req;
     memset(&req, 0, sizeof(req));
@@ -87,10 +86,14 @@ typedef struct {
     task_status_t status;
     pthread_t thread;
     volatile int thread_running, cancel_flag, pause_flag;
-    long long downloaded_bytes, total_bytes;
+
+    long long resume_offset;     /* bytes on disk before this session */
+    long long downloaded_bytes;  /* total including resume_offset (atomic access) */
+    long long total_bytes;       /* full file size = resume_offset + remaining */
     double speed_kbps;
     time_t last_update;
     long long last_bytes;
+
     CURL *curl;
     FILE *fp;
 } download_task_t;
@@ -203,16 +206,15 @@ static void curl_init_once(void) {
 }
 
 /* ------------------------------------------------------------------ */
-/* libcurl callbacks                                                   */
+/* libcurl callbacks - OPTIMIZED                                       */
 /* ------------------------------------------------------------------ */
 static size_t write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
     download_task_t *task = (download_task_t *)userdata;
     size_t realsize = size * nmemb;
     size_t written = fwrite(ptr, 1, realsize, task->fp);
     if (written != realsize) return 0;
-    pthread_mutex_lock(&g_tasks_mutex);
-    task->downloaded_bytes += (long long)written;
-    pthread_mutex_unlock(&g_tasks_mutex);
+    /* Atomic add - no mutex needed. Safe on x86_64 for aligned 8-byte access. */
+    __atomic_fetch_add(&task->downloaded_bytes, (long long)written, __ATOMIC_RELAXED);
     return written;
 }
 
@@ -221,15 +223,24 @@ static int progress_cb(void *clientp, curl_off_t dltotal, curl_off_t dlnow,
     (void)dlnow; (void)ultotal; (void)ulnow;
     download_task_t *task = (download_task_t *)clientp;
     if (task->cancel_flag || task->pause_flag) return 1;
-    pthread_mutex_lock(&g_tasks_mutex);
-    if (dltotal > 0) task->total_bytes = (long long)dltotal;
+
     time_t now = time(NULL);
+    /* Early return - skip mutex if we already updated this second */
+    if (now == task->last_update) return 0;
+
+    pthread_mutex_lock(&g_tasks_mutex);
+    /* Correct total: resume_offset + remaining bytes */
+    if (dltotal > 0) {
+        task->total_bytes = task->resume_offset + (long long)dltotal;
+    }
     if (now > task->last_update) {
         double elapsed = difftime(now, task->last_update);
         if (elapsed >= 1.0) {
-            long long delta = task->downloaded_bytes - task->last_bytes;
+            long long downloaded = __atomic_load_n(&task->downloaded_bytes,
+                                                    __ATOMIC_RELAXED);
+            long long delta = downloaded - task->last_bytes;
             task->speed_kbps = (delta / elapsed) / 1024.0;
-            task->last_bytes = task->downloaded_bytes;
+            task->last_bytes = downloaded;
             task->last_update = now;
         }
     }
@@ -254,13 +265,17 @@ static void *download_worker(void *arg) {
             task->status = TASK_DOWNLOADING;
             pthread_mutex_unlock(&g_tasks_mutex);
         }
+
         struct stat st;
         long long existing = 0;
         if (stat(task->filepath, &st) == 0) existing = (long long)st.st_size;
-        task->downloaded_bytes = existing;
+
+        task->resume_offset = existing;
+        __atomic_store_n(&task->downloaded_bytes, existing, __ATOMIC_RELAXED);
         task->last_bytes = existing;
         task->last_update = time(NULL);
         task->speed_kbps = 0.0;
+
         task->fp = fopen(task->filepath, "ab");
         if (!task->fp) {
             pthread_mutex_lock(&g_tasks_mutex);
@@ -268,6 +283,9 @@ static void *download_worker(void *arg) {
             pthread_mutex_unlock(&g_tasks_mutex);
             break;
         }
+        /* Large file buffer - reduces write() syscalls */
+        setvbuf(task->fp, NULL, _IOFBF, 131072);
+
         task->curl = curl_easy_init();
         if (!task->curl) {
             fclose(task->fp); task->fp = NULL;
@@ -291,6 +309,11 @@ static void *download_worker(void *arg) {
         curl_easy_setopt(task->curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
         curl_easy_setopt(task->curl, CURLOPT_LOW_SPEED_TIME, 60L);
         curl_easy_setopt(task->curl, CURLOPT_FAILONERROR, 0L);
+        /* --- Throughput optimizations --- */
+        curl_easy_setopt(task->curl, CURLOPT_BUFFERSIZE, 262144L);   /* 256KB */
+        curl_easy_setopt(task->curl, CURLOPT_TCP_NODELAY, 1L);
+        curl_easy_setopt(task->curl, CURLOPT_NOSIGNAL, 1L);
+
         CURLcode res = curl_easy_perform(task->curl);
         long http_code = 0;
         curl_easy_getinfo(task->curl, CURLINFO_RESPONSE_CODE, &http_code);
@@ -298,11 +321,18 @@ static void *download_worker(void *arg) {
         task->curl = NULL;
         fclose(task->fp);
         task->fp = NULL;
+
         if (res == CURLE_OK && http_code >= 200 && http_code < 300) {
             pthread_mutex_lock(&g_tasks_mutex);
             task->status = TASK_COMPLETED;
             task->speed_kbps = 0.0;
-            task->total_bytes = task->downloaded_bytes;
+            __atomic_store_n(&task->downloaded_bytes, task->total_bytes,
+                             __ATOMIC_RELAXED);
+            if (task->total_bytes == 0) {
+                long long d = __atomic_load_n(&task->downloaded_bytes,
+                                              __ATOMIC_RELAXED);
+                task->total_bytes = d;
+            }
             pthread_mutex_unlock(&g_tasks_mutex);
             ps5_notify("Download complete: %s", task->filename);
             break;
@@ -312,7 +342,7 @@ static void *download_worker(void *arg) {
                 unlink(task->filepath);
                 pthread_mutex_lock(&g_tasks_mutex);
                 task->status = TASK_CANCELLED;
-                task->downloaded_bytes = 0;
+                __atomic_store_n(&task->downloaded_bytes, 0LL, __ATOMIC_RELAXED);
                 task->total_bytes = 0;
                 task->speed_kbps = 0.0;
                 pthread_mutex_unlock(&g_tasks_mutex);
@@ -341,11 +371,34 @@ static int add_download_task(const char *url, const char *filename) {
         return -1;
     }
     pthread_mutex_lock(&g_tasks_mutex);
-    if (g_task_count >= MAX_TASKS) {
-        pthread_mutex_unlock(&g_tasks_mutex);
-        return -1;
+
+    /* Try to reuse a free slot: cancelled first, then completed */
+    download_task_t *t = NULL;
+    for (int i = 0; i < g_task_count; i++) {
+        if (g_tasks[i].status == TASK_CANCELLED && !g_tasks[i].thread_running) {
+            t = &g_tasks[i];
+            dlm_log("reusing cancelled slot %d", i);
+            break;
+        }
     }
-    download_task_t *t = &g_tasks[g_task_count];
+    if (!t) {
+        for (int i = 0; i < g_task_count; i++) {
+            if (g_tasks[i].status == TASK_COMPLETED && !g_tasks[i].thread_running) {
+                t = &g_tasks[i];
+                dlm_log("reusing completed slot %d", i);
+                break;
+            }
+        }
+    }
+    if (!t) {
+        if (g_task_count >= MAX_TASKS) {
+            dlm_log("task limit reached (%d)", g_task_count);
+            pthread_mutex_unlock(&g_tasks_mutex);
+            return -1;
+        }
+        t = &g_tasks[g_task_count++];
+    }
+
     memset(t, 0, sizeof(*t));
     t->id = g_next_id++;
     snprintf(t->url, sizeof(t->url), "%s", url);
@@ -356,7 +409,6 @@ static int add_download_task(const char *url, const char *filename) {
     snprintf(t->filepath, sizeof(t->filepath), "%s/%s", DOWNLOAD_DIR, t->filename);
     t->status = TASK_DOWNLOADING;
     t->thread_running = 1;
-    g_task_count++;
     int id = t->id;
     pthread_mutex_unlock(&g_tasks_mutex);
 
@@ -403,7 +455,8 @@ static void handle_action(int id, const char *cmd) {
             t->status == TASK_CANCELLED) {
             unlink(t->filepath);
             t->status = TASK_CANCELLED;
-            t->downloaded_bytes = 0; t->total_bytes = 0;
+            __atomic_store_n(&t->downloaded_bytes, 0LL, __ATOMIC_RELAXED);
+            t->total_bytes = 0;
         } else { t->cancel_flag = 1; t->pause_flag = 0; }
     }
     pthread_mutex_unlock(&g_tasks_mutex);
@@ -422,14 +475,15 @@ static void build_status_json(char *buf, size_t bufsize) {
         if (t->status == TASK_CANCELLED) continue;
         char esc[512];
         json_escape(t->filename, esc, sizeof(esc));
+        long long dl_bytes = __atomic_load_n(&t->downloaded_bytes, __ATOMIC_RELAXED);
         double pct = (t->total_bytes > 0)
-            ? (100.0 * (double)t->downloaded_bytes / (double)t->total_bytes) : 0.0;
+            ? (100.0 * (double)dl_bytes / (double)t->total_bytes) : 0.0;
         off += snprintf(buf + off, bufsize - off,
             "%s{\"id\":%d,\"filename\":\"%s\",\"status\":\"%s\","
             "\"downloaded_bytes\":%lld,\"total_bytes\":%lld,"
             "\"percentage\":%.1f,\"speed_kbps\":%.1f}",
             first ? "" : ",", t->id, esc, status_str(t->status),
-            t->downloaded_bytes, t->total_bytes, pct, t->speed_kbps);
+            dl_bytes, t->total_bytes, pct, t->speed_kbps);
         first = 0;
     }
     off += snprintf(buf + off, bufsize - off, "]");
@@ -437,7 +491,7 @@ static void build_status_json(char *buf, size_t bufsize) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Web UI (embedded single-page mobile-first)                          */
+/* Web UI (embedded)                                                   */
 /* ------------------------------------------------------------------ */
 static const char WEB_UI[] =
 "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>"
@@ -744,8 +798,6 @@ int main(void) {
     }
 
     dlm_log("server listening on port %d", HTTP_PORT);
-
-    /* Single startup notification */
     ps5_notify("PS5 Download Manager\nhttp://%s:%d", ips, HTTP_PORT);
 
     int loop_count = 0;
