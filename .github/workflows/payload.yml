@@ -8,35 +8,71 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
 
     steps:
     - name: Checkout repository
       uses: actions/checkout@v4
 
-    - name: Install PS5 Payload SDK (prebuilt with libs)
+    - name: Install PS5 Payload SDK (toolchain)
       run: |
-        echo "==> Downloading prebuilt SDK from pacbrew-repo..."
         wget -q https://github.com/ps5-payload-dev/pacbrew-repo/releases/latest/download/ps5-payload-dev.tar.gz
-        echo "==> Extracting to /opt..."
         sudo tar xf ps5-payload-dev.tar.gz -C /
         echo "PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk" >> $GITHUB_ENV
 
-    - name: Verify required libraries
+    - name: Restore PacBrew ports cache
+      id: cache-ports-restore
+      uses: actions/cache/restore@v4
+      with:
+        path: /opt/ps5-payload-sdk/target/user/homebrew
+        key: pacbrew-ports-v0.40.2-${{ runner.os }}
+
+    - name: Download PacBrew ports (cache miss only)
+      if: steps.cache-ports-restore.outputs.cache-hit != 'true'
       run: |
-        echo "=== Checking for libcurl and mbedtls ==="
-        ls -la /opt/ps5-payload-sdk/target/lib/libcurl.a \
-               /opt/ps5-payload-sdk/target/lib/libmbedtls.a \
-               /opt/ps5-payload-sdk/target/lib/libmbedx509.a \
-               /opt/ps5-payload-sdk/target/lib/libmbedcrypto.a
+        echo "==> Cache miss. Downloading PacBrew ports image (approx. 346 MB)..."
+        wget -q https://github.com/ps5-payload-dev/pacbrew-repo/releases/download/v0.40.2/ps5-payload-dev.tar.gz -O /tmp/pacbrew-ports.tar.gz
+
+        echo "==> Extracting to /tmp/ports..."
+        mkdir -p /tmp/ports
+        sudo tar xf /tmp/pacbrew-ports.tar.gz -C /tmp/ports
+
+        echo "==> Locating homebrew directory..."
+        HOMEBREW=$(find /tmp/ports -type d -path '*/user/homebrew' | head -1)
+        echo "Found: $HOMEBREW"
+        if [ -z "$HOMEBREW" ]; then
+          echo "ERROR: Could not locate user/homebrew"
+          find /tmp/ports -maxdepth 5 -type d | head -50
+          exit 1
+        fi
+
+        echo "==> Installing homebrew libraries..."
+        sudo mkdir -p /opt/ps5-payload-sdk/target/user/homebrew
+        sudo cp -r "$HOMEBREW"/* /opt/ps5-payload-sdk/target/user/homebrew/
+
+        echo "==> Verifying required libraries..."
+        for lib in libcurl.a libmbedtls.a libmbedx509.a libmbedcrypto.a; do
+          if [ ! -f "/opt/ps5-payload-sdk/target/user/homebrew/lib/$lib" ]; then
+            echo "ERROR: Missing $lib"
+            exit 1
+          fi
+        done
+        echo "All required libraries present."
+
+        rm -rf /tmp/pacbrew-ports.tar.gz /tmp/ports
+
+    - name: Save PacBrew ports cache
+      if: steps.cache-ports-restore.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: /opt/ps5-payload-sdk/target/user/homebrew
+        key: pacbrew-ports-v0.40.2-${{ runner.os }}
 
     - name: Prepare source
       run: |
         if [ -f main.c ] && [ ! -f ps5_download_manager.c ]; then
           cp main.c ps5_download_manager.c
         fi
-        echo "=== Source files ==="
-        ls -la *.c
 
     - name: Write Makefile
       run: |
@@ -44,9 +80,14 @@ jobs:
         PS5_PAYLOAD_SDK ?= /opt/ps5-payload-sdk
         include $(PS5_PAYLOAD_SDK)/toolchain/prospero.mk
 
+        TARGET := $(PS5_PAYLOAD_SDK)/target
+        HOMEBREW := $(TARGET)/user/homebrew
+
         BIN := ps5_download_manager.elf
-        CFLAGS += -O2 -Wall -Wextra -pthread
-        LDADD += -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lpthread -lkernel_sys
+        CFLAGS += -O2 -Wall -Wextra -pthread -I$(HOMEBREW)/include
+        LDADD += -L$(HOMEBREW)/lib \
+                 -lcurl -lmbedtls -lmbedx509 -lmbedcrypto \
+                 -lpthread -lkernel_sys
 
         all: $(BIN)
         EOF
