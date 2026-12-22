@@ -8,39 +8,31 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
 
     steps:
     - name: Checkout repository
       uses: actions/checkout@v4
 
-    - name: Install PS5 Payload SDK
+    - name: Install PS5 Payload SDK (prebuilt with libs)
       run: |
-        wget -q https://github.com/ps5-payload-dev/sdk/releases/latest/download/ps5-payload-sdk.zip
-        sudo unzip -q -d /opt ps5-payload-sdk.zip
+        echo "==> Downloading prebuilt SDK from pacbrew-repo..."
+        wget -q https://github.com/ps5-payload-dev/pacbrew-repo/releases/latest/download/ps5-payload-dev.tar.gz
+        echo "==> Extracting to /opt..."
+        sudo tar xf ps5-payload-dev.tar.gz -C /
         echo "PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk" >> $GITHUB_ENV
-        echo "=== SDK target/lib contents ==="
-        ls /opt/ps5-payload-sdk/target/lib/ || true
 
-    - name: Ensure curl and mbedtls libraries are available
+    - name: Verify required libraries
       run: |
-        if [ ! -f "/opt/ps5-payload-sdk/target/lib/libcurl.a" ]; then
-          echo "==> Building mbedtls and libcurl (this may take 10-20 minutes)..."
-          git clone --depth 1 https://github.com/ps5-payload-dev/pacbrew-repo.git
-          cd pacbrew-repo
-          export PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk
-          export MAKEFLAGS=-j$(nproc)
-          ./ci-libs.sh mbedtls libcurl
-          echo "==> Libraries built successfully"
-          ls /opt/ps5-payload-sdk/target/lib/ | grep -E 'curl|mbed'
-        else
-          echo "==> libcurl already present in SDK, skipping build"
-        fi
+        echo "=== Checking for libcurl and mbedtls ==="
+        ls -la /opt/ps5-payload-sdk/target/lib/libcurl.a \
+               /opt/ps5-payload-sdk/target/lib/libmbedtls.a \
+               /opt/ps5-payload-sdk/target/lib/libmbedx509.a \
+               /opt/ps5-payload-sdk/target/lib/libmbedcrypto.a
 
     - name: Prepare source
       run: |
         if [ -f main.c ] && [ ! -f ps5_download_manager.c ]; then
-          echo "==> Renaming main.c -> ps5_download_manager.c to match ELF name"
           cp main.c ps5_download_manager.c
         fi
         echo "=== Source files ==="
@@ -58,9 +50,6 @@ jobs:
 
         all: $(BIN)
         EOF
-        echo "=== Makefile ==="
-        cat Makefile
-        echo "=== end ==="
 
     - name: Build Payload
       run: |
