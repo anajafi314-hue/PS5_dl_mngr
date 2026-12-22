@@ -1,5 +1,5 @@
 /*
- * PS5 Download Manager Payload - diagnostic version
+ * PS5 Download Manager Payload - thread-diagnostic version
  */
 
 #define _GNU_SOURCE
@@ -240,6 +240,7 @@ static int progress_cb(void *clientp, curl_off_t dltotal, curl_off_t dlnow,
 /* ------------------------------------------------------------------ */
 static void *download_worker(void *arg) {
     download_task_t *task = (download_task_t *)arg;
+    dlm_log("download_worker started id=%d", task->id);
     while (!task->cancel_flag) {
         if (task->pause_flag) {
             pthread_mutex_lock(&g_tasks_mutex);
@@ -324,6 +325,7 @@ static void *download_worker(void *arg) {
         break;
     }
     task->thread_running = 0;
+    dlm_log("download_worker ended id=%d", task->id);
     return NULL;
 }
 
@@ -331,7 +333,6 @@ static void *download_worker(void *arg) {
 /* Task control                                                        */
 /* ------------------------------------------------------------------ */
 static int add_download_task(const char *url, const char *filename) {
-    /* Lazy curl init - only on first download */
     pthread_once(&g_curl_once, curl_init_once);
     if (g_curl_init_result != 0) {
         dlm_log("curl_global_init failed, aborting add");
@@ -356,14 +357,23 @@ static int add_download_task(const char *url, const char *filename) {
     g_task_count++;
     int id = t->id;
     pthread_mutex_unlock(&g_tasks_mutex);
-    if (pthread_create(&t->thread, NULL, download_worker, t) != 0) {
+
+    /* Use explicit stack size for download thread */
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&attr, 1024 * 1024);
+    int pret = pthread_create(&t->thread, &attr, download_worker, t);
+    pthread_attr_destroy(&attr);
+
+    if (pret != 0) {
+        dlm_log("download pthread_create failed: %d", pret);
         pthread_mutex_lock(&g_tasks_mutex);
         t->status = TASK_ERROR;
         t->thread_running = 0;
         pthread_mutex_unlock(&g_tasks_mutex);
         return -1;
     }
-    pthread_detach(t->thread);
     ps5_notify("Download started: %s", t->filename);
     return id;
 }
@@ -379,8 +389,12 @@ static void handle_action(int id, const char *cmd) {
             t->pause_flag = 0; t->cancel_flag = 0;
             if (!t->thread_running) {
                 t->status = TASK_DOWNLOADING; t->thread_running = 1;
-                pthread_create(&t->thread, NULL, download_worker, t);
-                pthread_detach(t->thread);
+                pthread_attr_t attr;
+                pthread_attr_init(&attr);
+                pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+                pthread_attr_setstacksize(&attr, 1024 * 1024);
+                pthread_create(&t->thread, &attr, download_worker, t);
+                pthread_attr_destroy(&attr);
             } else t->status = TASK_DOWNLOADING;
         }
     } else if (strcmp(cmd, "cancel") == 0) {
@@ -422,7 +436,7 @@ static void build_status_json(char *buf, size_t bufsize) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Web UI (embedded)                                                   */
+/* Web UI                                                              */
 /* ------------------------------------------------------------------ */
 static const char WEB_UI[] =
 "<!DOCTYPE html><html><head><meta charset='utf-8'>"
@@ -572,16 +586,31 @@ static void handle_action_req(int fd, const char *params) {
     send_response(fd, 200, "application/json", "{\"ok\":true}");
 }
 
+/* ------------------------------------------------------------------ */
+/* Connection thread - heap-allocated buffer, detailed logging        */
+/* ------------------------------------------------------------------ */
 static void *connection_thread(void *arg) {
+    dlm_log("THREAD: entered (arg=%p)", arg);
+    if (!arg) { dlm_log("THREAD: arg is NULL!"); return NULL; }
     int fd = *(int *)arg;
+    dlm_log("THREAD: fd=%d", fd);
     free(arg);
-    dlm_log("connection_thread started fd=%d", fd);
+    dlm_log("THREAD: arg freed");
+
     struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    char req[16384];
-    ssize_t n = recv(fd, req, sizeof(req) - 1, 0);
-    if (n <= 0) { close(fd); return NULL; }
+
+    char *req = malloc(16384);
+    if (!req) { dlm_log("THREAD: malloc req failed"); close(fd); return NULL; }
+
+    ssize_t n = recv(fd, req, 16383, 0);
+    if (n <= 0) {
+        dlm_log("THREAD: recv failed n=%zd errno=%d", n, errno);
+        free(req); close(fd); return NULL;
+    }
     req[n] = '\0';
+    dlm_log("THREAD: got %zd bytes", n);
+
     char method[16] = {0}, raw_path[1024] = {0};
     sscanf(req, "%15s %1023s", method, raw_path);
     char *q = strchr(raw_path, '?');
@@ -595,12 +624,18 @@ static void *connection_thread(void *arg) {
         query = q + 1;
     } else snprintf(path, sizeof(path), "%s", raw_path);
     dlm_log("REQ: %s %s", method, path);
+
     if (strcmp(path, "/") == 0) {
         send_response(fd, 200, "text/html; charset=utf-8", WEB_UI);
     } else if (strcmp(path, "/api/status") == 0) {
-        char json[65536];
-        build_status_json(json, sizeof(json));
-        send_response(fd, 200, "application/json", json);
+        char *json = malloc(65536);
+        if (json) {
+            build_status_json(json, 65536);
+            send_response(fd, 200, "application/json", json);
+            free(json);
+        } else {
+            send_response(fd, 500, "text/plain", "oom");
+        }
     } else if (strcmp(path, "/api/add") == 0) {
         if (strcmp(method, "POST") == 0) {
             const char *body = strstr(req, "\r\n\r\n");
@@ -613,7 +648,19 @@ static void *connection_thread(void *arg) {
     } else {
         send_response(fd, 404, "text/plain", "Not Found");
     }
+
+    free(req);
     close(fd);
+    dlm_log("THREAD: done fd=%d", fd);
+    return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* Self-test thread                                                    */
+/* ------------------------------------------------------------------ */
+static void *self_test_thread(void *arg) {
+    (void)arg;
+    dlm_log("SELF-TEST: thread is running!");
     return NULL;
 }
 
@@ -653,67 +700,77 @@ static void get_local_ips(char *out, size_t out_size) {
 /* ------------------------------------------------------------------ */
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
-    
+
     dlm_log("====================================");
     dlm_log("DLM START (pid=%d)", getpid());
     ps5_notify("DLM: 1-boot");
-    
+
     if (mkdir(DOWNLOAD_DIR, 0755) != 0 && errno != EEXIST) {
         dlm_log("mkdir fail err=%d", errno);
     }
     ps5_notify("DLM: 2-mkdir");
-    
+
     char ips[256] = {0};
     get_local_ips(ips, sizeof(ips));
     dlm_log("IPs: %s", ips);
     ps5_notify("DLM: 3-ip=%s", ips);
-    
+
     int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd < 0) {
         dlm_log("socket fail err=%d", errno);
         ps5_notify("DLM: socket err=%d", errno);
         return 1;
     }
-    
+
     int opt = 1;
     setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-    
+
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
     addr.sin_port = htons(HTTP_PORT);
-    
+
     if (bind(listen_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         dlm_log("bind fail err=%d", errno);
         ps5_notify("DLM: bind err=%d", errno);
         close(listen_fd);
         return 1;
     }
-    
+
     if (listen(listen_fd, 16) < 0) {
         dlm_log("listen fail err=%d", errno);
         ps5_notify("DLM: listen err=%d", errno);
         close(listen_fd);
         return 1;
     }
-    
-    dlm_log("server listening on port %d, entering accept loop", HTTP_PORT);
+
+    dlm_log("server listening on port %d", HTTP_PORT);
     ps5_notify("DLM: 4-ready http://%s:%d", ips, HTTP_PORT);
-    
+
+    /* --------- PTHREAD SELF-TEST --------- */
+    dlm_log("SELF-TEST: starting pthread test...");
+    pthread_t self_t;
+    int self_ret = pthread_create(&self_t, NULL, self_test_thread, NULL);
+    dlm_log("SELF-TEST: pthread_create returned %d", self_ret);
+    if (self_ret == 0) {
+        pthread_detach(self_t);
+        usleep(500000);  /* give thread 0.5s to run */
+        dlm_log("SELF-TEST: done (should have seen 'thread is running' above)");
+    } else {
+        dlm_log("SELF-TEST: PTHREAD_CREATE FAILED! pthread is broken");
+    }
+    /* --------- END SELF-TEST --------- */
+
+    ps5_notify("DLM: 5-accept-loop");
     int loop_count = 0;
-    int consecutive_errors = 0;
-    
+
     for (;;) {
         loop_count++;
-        
         struct pollfd pfd = { .fd = listen_fd, .events = POLLIN, .revents = 0 };
         int pret = poll(&pfd, 1, 5000);
-        
         if (pret == 0) {
-            if (loop_count % 6 == 0) {
-                dlm_log("heartbeat loop=%d alive", loop_count);
-            }
+            if (loop_count % 6 == 0) dlm_log("heartbeat loop=%d", loop_count);
             continue;
         }
         if (pret < 0) {
@@ -722,38 +779,38 @@ int main(void) {
             usleep(100000);
             continue;
         }
-        
+
         struct sockaddr_in client_addr;
         socklen_t client_len = sizeof(client_addr);
         int client_fd = accept(listen_fd, (struct sockaddr *)&client_addr, &client_len);
-        
         if (client_fd < 0) {
-            consecutive_errors++;
-            dlm_log("accept fail err=%d (errors=%d)", errno, consecutive_errors);
-            if (consecutive_errors <= 3) {
-                ps5_notify("DLM: accept err=%d", errno);
-            }
+            dlm_log("accept fail err=%d", errno);
             usleep(100000);
             continue;
         }
-        consecutive_errors = 0;
-        
         char client_ip[32] = "?";
         inet_ntop(AF_INET, &client_addr.sin_addr, client_ip, sizeof(client_ip));
         dlm_log("ACCEPT from %s fd=%d loop=%d", client_ip, client_fd, loop_count);
-        ps5_notify("DLM: request from %s", client_ip);
-        
+
         int *pfd_ptr = malloc(sizeof(int));
-        if (!pfd_ptr) { close(client_fd); continue; }
+        if (!pfd_ptr) { dlm_log("malloc pfd failed"); close(client_fd); continue; }
         *pfd_ptr = client_fd;
-        
+        dlm_log("about to pthread_create (stack=1MB, detached)");
+
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        pthread_attr_setstacksize(&attr, 1024 * 1024);
         pthread_t t;
-        if (pthread_create(&t, NULL, connection_thread, pfd_ptr) == 0) {
-            pthread_detach(t);
-        } else {
-            dlm_log("pthread_create fail");
+        int pret2 = pthread_create(&t, &attr, connection_thread, pfd_ptr);
+        pthread_attr_destroy(&attr);
+        dlm_log("pthread_create returned %d", pret2);
+
+        if (pret2 != 0) {
+            dlm_log("pthread_create FAILED for connection, errno=%d", errno);
             free(pfd_ptr);
             close(client_fd);
         }
+        ps5_notify("DLM: accepted from %s", client_ip);
     }
 }
