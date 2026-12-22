@@ -16,9 +16,7 @@ jobs:
 
     - name: Install PS5 Payload SDK (toolchain)
       run: |
-        # Download to /tmp (always writable by runner user)
         wget -q https://github.com/ps5-payload-dev/sdk/releases/latest/download/ps5-payload-sdk.zip -O /tmp/sdk.zip
-        # sudo is required to extract to /opt
         sudo unzip -q -d /opt /tmp/sdk.zip
         echo "PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk" >> $GITHUB_ENV
 
@@ -26,20 +24,14 @@ jobs:
       run: |
         if [ ! -f "vendor/lib/libcurl.a" ]; then
           echo "ERROR: vendor/lib/libcurl.a not found in repository."
-          echo "Please extract libcurl.a from ps5-payload-dev.tar.gz on your phone"
-          echo "and commit it under vendor/lib/ in this repo."
           exit 1
         fi
-        echo "=== Installing vendor libraries ==="
-        # sudo mkdir is required for /opt paths
         sudo mkdir -p /opt/ps5-payload-sdk/target/user/homebrew/lib
         sudo mkdir -p /opt/ps5-payload-sdk/target/user/homebrew/include
-        # sudo cp is required to write into root-owned directories
         sudo cp -r vendor/lib/* /opt/ps5-payload-sdk/target/user/homebrew/lib/
         if [ -d "vendor/include" ] && [ "$(ls -A vendor/include 2>/dev/null)" ]; then
           sudo cp -r vendor/include/* /opt/ps5-payload-sdk/target/user/homebrew/include/
         fi
-        echo "=== Installed libraries ==="
         ls -la /opt/ps5-payload-sdk/target/user/homebrew/lib/
 
     - name: Prepare source
@@ -62,6 +54,11 @@ jobs:
         LDADD += -L$(HOMEBREW)/lib -lcurl -lpthread -lkernel_sys
 
         all: $(BIN)
+
+        clean:
+        	rm -f $(BIN) *.o
+
+        .PHONY: all clean
         EOF
         echo "=== Generated Makefile ==="
         cat Makefile
