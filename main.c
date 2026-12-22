@@ -1,6 +1,9 @@
 /*
  * PS5 Download Manager Payload
  * Target: PlayStation 5 (FreeBSD / Prospero), ps5-payload-dev/sdk
+ *
+ * Builds a threaded HTTP server on port 8080 with an embedded mobile-first
+ * web UI and a libcurl download engine supporting pause/resume/cancel.
  */
 
 #define _GNU_SOURCE
@@ -16,6 +19,7 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <ifaddrs.h>
@@ -23,7 +27,13 @@
 #include <curl/curl.h>
 
 /* ------------------------------------------------------------------ */
-/* PS5 native notification (sceKernelSendNotificationRequest)          */
+/* Config                                                              */
+/* ------------------------------------------------------------------ */
+/* Change HTTP_PORT below to 9021 if you want a different port */
+#define HTTP_PORT 8080
+
+/* ------------------------------------------------------------------ */
+/* PS5 native notification                                             */
 /* ------------------------------------------------------------------ */
 typedef struct {
     char useless1[45];
@@ -44,7 +54,7 @@ static void ps5_notify(const char *fmt, ...) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Download task model                                                */
+/* Download task model                                                 */
 /* ------------------------------------------------------------------ */
 #define MAX_TASKS 64
 #define DOWNLOAD_DIR "/data/ps5_downloads"
@@ -67,7 +77,6 @@ typedef struct {
 
     pthread_t thread;
     volatile int thread_running;
-
     volatile int cancel_flag;
     volatile int pause_flag;
 
@@ -86,6 +95,9 @@ static download_task_t g_tasks[MAX_TASKS];
 static int g_task_count = 0;
 static int g_next_id = 1;
 static pthread_mutex_t g_tasks_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static int g_conn_count = 0;
+static pthread_mutex_t g_conn_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 static const char *status_str(task_status_t s) {
     switch (s) {
@@ -107,7 +119,7 @@ static download_task_t *find_task_locked(int id) {
 }
 
 /* ------------------------------------------------------------------ */
-/* JSON escaping / URL decode / helpers                               */
+/* Helpers                                                             */
 /* ------------------------------------------------------------------ */
 static void json_escape(const char *src, char *dst, size_t dst_size) {
     size_t j = 0;
@@ -200,7 +212,7 @@ static void extract_filename_from_url(const char *url,
 }
 
 /* ------------------------------------------------------------------ */
-/* libcurl callbacks                                                  */
+/* libcurl callbacks                                                   */
 /* ------------------------------------------------------------------ */
 static size_t write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
     download_task_t *task = (download_task_t *)userdata;
@@ -239,7 +251,7 @@ static int progress_cb(void *clientp, curl_off_t dltotal, curl_off_t dlnow,
 }
 
 /* ------------------------------------------------------------------ */
-/* Download worker thread                                             */
+/* Download worker                                                     */
 /* ------------------------------------------------------------------ */
 static void *download_worker(void *arg) {
     download_task_t *task = (download_task_t *)arg;
@@ -337,7 +349,7 @@ static void *download_worker(void *arg) {
                 pthread_mutex_unlock(&g_tasks_mutex);
                 break;
             }
-            continue; /* pause path */
+            continue;
         }
 
         pthread_mutex_lock(&g_tasks_mutex);
@@ -353,7 +365,7 @@ static void *download_worker(void *arg) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Task creation / control                                            */
+/* Task control                                                       */
 /* ------------------------------------------------------------------ */
 static int add_download_task(const char *url, const char *filename) {
     pthread_mutex_lock(&g_tasks_mutex);
@@ -469,7 +481,7 @@ static void build_status_json(char *buf, size_t bufsize) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Embedded mobile-first web UI                                       */
+/* Embedded web UI                                                    */
 /* ------------------------------------------------------------------ */
 static const char WEB_UI[] =
 "<!DOCTYPE html>\n"
@@ -583,9 +595,19 @@ static const char WEB_UI[] =
 "</html>\n";
 
 /* ------------------------------------------------------------------ */
-/* Minimal HTTP server                                                */
+/* HTTP server                                                        */
 /* ------------------------------------------------------------------ */
-#define HTTP_PORT 8080
+static void send_all(int fd, const char *buf, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = send(fd, buf + sent, len - sent, 0);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            break;
+        }
+        sent += (size_t)n;
+    }
+}
 
 static void send_response(int fd, int status_code, const char *content_type,
                           const char *body) {
@@ -603,8 +625,9 @@ static void send_response(int fd, int status_code, const char *content_type,
         "Access-Control-Allow-Origin: *\r\n"
         "\r\n",
         status_code, status_text, content_type, strlen(body));
-    send(fd, header, (size_t)hlen, 0);
-    send(fd, body, strlen(body), 0);
+    if (hlen < 0) return;
+    send_all(fd, header, (size_t)hlen);
+    send_all(fd, body, strlen(body));
 }
 
 static void handle_add_request(int fd, const char *params) {
@@ -648,6 +671,20 @@ static void *connection_thread(void *arg) {
     int fd = *(int *)arg;
     free(arg);
 
+    /* Diagnostic: log first 3 connections */
+    pthread_mutex_lock(&g_conn_mutex);
+    int my_count = ++g_conn_count;
+    pthread_mutex_unlock(&g_conn_mutex);
+    if (my_count <= 3) {
+        ps5_notify("DLM: request #%d received", my_count);
+    }
+
+    /* Prevent thread from hanging forever if client stalls */
+    struct timeval tv;
+    tv.tv_sec = 5;
+    tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
     char req[16384];
     ssize_t n = recv(fd, req, sizeof(req) - 1, 0);
     if (n <= 0) { close(fd); return NULL; }
@@ -686,6 +723,8 @@ static void *connection_thread(void *arg) {
         }
     } else if (strcmp(path, "/api/action") == 0) {
         handle_action_request(fd, query);
+    } else if (strcmp(path, "/api/ping") == 0) {
+        send_response(fd, 200, "text/plain", "pong");
     } else {
         send_response(fd, 404, "text/plain", "Not Found");
     }
@@ -695,42 +734,60 @@ static void *connection_thread(void *arg) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Network helper: find non-loopback IPv4                             */
+/* Network helper: list all active IPv4 addresses                     */
 /* ------------------------------------------------------------------ */
-static void get_local_ip(char *out, size_t out_size) {
+static void get_local_ips(char *out, size_t out_size) {
     struct ifaddrs *ifaddr = NULL;
     if (getifaddrs(&ifaddr) == -1) {
         snprintf(out, out_size, "unknown");
         return;
     }
+
+    out[0] = '\0';
+    size_t pos = 0;
+    int count = 0;
+
     for (struct ifaddrs *ifa = ifaddr; ifa; ifa = ifa->ifa_next) {
-        if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
+        if (!ifa->ifa_addr) continue;
+        if (ifa->ifa_addr->sa_family != AF_INET) continue;
         if (ifa->ifa_flags & IFF_LOOPBACK) continue;
+        if (!(ifa->ifa_flags & IFF_UP)) continue;
+
         struct sockaddr_in *sin = (struct sockaddr_in *)ifa->ifa_addr;
         if (sin->sin_addr.s_addr == 0) continue;
-        inet_ntop(AF_INET, &sin->sin_addr, out, (socklen_t)out_size);
-        freeifaddrs(ifaddr);
-        return;
+
+        char ipstr[32];
+        inet_ntop(AF_INET, &sin->sin_addr, ipstr, sizeof(ipstr));
+
+        if (count > 0 && pos < out_size - 2) {
+            pos += (size_t)snprintf(out + pos, out_size - pos, ", ");
+        }
+        if (pos < out_size - 32) {
+            pos += (size_t)snprintf(out + pos, out_size - pos, "%s", ipstr);
+        }
+        count++;
     }
+
     freeifaddrs(ifaddr);
-    snprintf(out, out_size, "unknown");
+    if (out[0] == '\0') snprintf(out, out_size, "unknown");
 }
 
 /* ------------------------------------------------------------------ */
 /* Main                                                               */
 /* ------------------------------------------------------------------ */
 int main(void) {
-    mkdir(DOWNLOAD_DIR, 0755);
+    ps5_notify("DLM: booting...");
 
+    mkdir(DOWNLOAD_DIR, 0755);
     curl_global_init(CURL_GLOBAL_DEFAULT);
 
-    char ip[64];
-    get_local_ip(ip, sizeof(ip));
-    ps5_notify("Download Manager starting on http://%s:%d", ip, HTTP_PORT);
+    char ips[256];
+    get_local_ips(ips, sizeof(ips));
+    ps5_notify("DLM: IPs = %s", ips);
 
     int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd < 0) {
-        ps5_notify("Download Manager: socket() failed");
+        ps5_notify("DLM: socket err=%d", errno);
         return 1;
     }
 
@@ -744,18 +801,18 @@ int main(void) {
     addr.sin_port = htons(HTTP_PORT);
 
     if (bind(listen_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        ps5_notify("Download Manager: bind() failed (port %d)", HTTP_PORT);
+        ps5_notify("DLM: bind err=%d port=%d", errno, HTTP_PORT);
         close(listen_fd);
         return 1;
     }
 
     if (listen(listen_fd, 16) < 0) {
-        ps5_notify("Download Manager: listen() failed");
+        ps5_notify("DLM: listen err=%d", errno);
         close(listen_fd);
         return 1;
     }
 
-    ps5_notify("Server ready: http://%s:%d", ip, HTTP_PORT);
+    ps5_notify("DLM: http://%s:%d", ips, HTTP_PORT);
 
     for (;;) {
         int client_fd = accept(listen_fd, NULL, NULL);
