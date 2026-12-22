@@ -22,19 +22,22 @@ jobs:
 
     - name: Install vendor libraries from repository
       run: |
-        if [ ! -f "vendor/lib/libcurl.a" ]; then
-          echo "ERROR: vendor/lib/libcurl.a not found."
-          exit 1
-        fi
+        for lib in libcurl.a libssl.a libcrypto.a; do
+          if [ ! -f "vendor/lib/$lib" ]; then
+            echo "ERROR: vendor/lib/$lib not found."
+            exit 1
+          fi
+        done
         if [ ! -f "vendor/include/curl/curl.h" ]; then
           echo "ERROR: vendor/include/curl/curl.h not found."
           exit 1
         fi
+
         sudo mkdir -p /opt/ps5-payload-sdk/target/user/homebrew/lib
         sudo mkdir -p /opt/ps5-payload-sdk/target/user/homebrew/include
         sudo cp -r vendor/lib/* /opt/ps5-payload-sdk/target/user/homebrew/lib/
         sudo cp -r vendor/include/* /opt/ps5-payload-sdk/target/user/homebrew/include/
-        ls /opt/ps5-payload-sdk/target/user/homebrew/include/curl/curl.h
+        ls -la /opt/ps5-payload-sdk/target/user/homebrew/lib/
 
     - name: Prepare source (case-insensitive)
       run: |
@@ -61,8 +64,8 @@ jobs:
         SRC := main.c
 
         CFLAGS += -O2 -Wall -Wextra -pthread -I$(HOMEBREW)/include
-        LDADD += -L$(HOMEBREW)/lib -lcurl \
-                 -L$(TARGET)/lib -lssl -lcrypto \
+        LDADD += -L$(HOMEBREW)/lib \
+                 -lcurl -lssl -lcrypto \
                  -lpthread -lkernel_sys
 
         all: $(BIN)
