@@ -1,28 +1,21 @@
-# PS5 Download Manager — Makefile
+# PS5 Download Manager — Minimal Makefile
 
 PS5_PAYLOAD_SDK ?= /opt/ps5-payload-sdk
 
-ifndef PS5_PAYLOAD_SDK
-$(error PS5_PAYLOAD_SDK is undefined. Export it before running make.)
+ifdef PS5_PAYLOAD_SDK
+include $(PS5_PAYLOAD_SDK)/toolchain/prospero.mk
+else
+$(error PS5_PAYLOAD_SDK is undefined)
 endif
 
-include $(PS5_PAYLOAD_SDK)/toolchain/prospero.mk
+ELF := ps5_download_manager.elf
+CFLAGS := -Wall -Wextra -O2 -pthread
+LDLIBS := -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lpthread -lkernel_sys
 
-TARGET := ps5_download_manager.elf
-OBJS   := main.o
+all: $(ELF)
 
-CFLAGS += -O2 -Wall -Wextra -pthread
-LDADD  += -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lpthread -lkernel_sys
-
-.PHONY: all clean
-
-all: $(TARGET)
-
-$(TARGET): $(OBJS)
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDADD)
-
-%.o: %.c
-	$(CC) $(CFLAGS) -c -o $@ $<
+$(ELF): main.c
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
 clean:
-	rm -f $(TARGET) $(OBJS)
+	rm -f $(ELF) *.o
