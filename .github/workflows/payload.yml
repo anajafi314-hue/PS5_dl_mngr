@@ -22,9 +22,11 @@ jobs:
 
     - name: Install vendor libraries from repository
       run: |
-        for lib in libcurl.a libssl.a libcrypto.a; do
+        # بررسی وجود تمام کتابخانه‌های موردنیاز
+        for lib in libcurl.a libssl.a libcrypto.a libpsl.a libzstd.a libz.a; do
           if [ ! -f "vendor/lib/$lib" ]; then
             echo "ERROR: vendor/lib/$lib not found."
+            echo "Please extract '$lib' from ps5-payload-dev.tar.gz and commit it under vendor/lib/"
             exit 1
           fi
         done
@@ -65,7 +67,8 @@ jobs:
 
         CFLAGS += -O2 -Wall -Wextra -pthread -I$(HOMEBREW)/include
         LDADD += -L$(HOMEBREW)/lib \
-                 -lcurl -lssl -lcrypto \
+                 -lcurl -lpsl -lzstd -lz \
+                 -lssl -lcrypto \
                  -lpthread -lkernel_sys
 
         all: $(BIN)
