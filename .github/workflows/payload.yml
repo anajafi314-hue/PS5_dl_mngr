@@ -22,38 +22,27 @@ jobs:
 
     - name: Install vendor libraries from repository
       run: |
-        echo "=== Repository vendor contents ==="
-        find vendor -type f 2>/dev/null || echo "(vendor directory missing)"
-
         if [ ! -f "vendor/lib/libcurl.a" ]; then
-          echo "ERROR: vendor/lib/libcurl.a not found in repository."
+          echo "ERROR: vendor/lib/libcurl.a not found."
           exit 1
         fi
         if [ ! -f "vendor/include/curl/curl.h" ]; then
-          echo "ERROR: vendor/include/curl/curl.h not found in repository."
-          echo "Please extract the 'curl' include folder from ps5-payload-dev.tar.gz"
-          echo "and commit it under vendor/include/curl/ in this repo."
+          echo "ERROR: vendor/include/curl/curl.h not found."
           exit 1
         fi
-
         sudo mkdir -p /opt/ps5-payload-sdk/target/user/homebrew/lib
         sudo mkdir -p /opt/ps5-payload-sdk/target/user/homebrew/include
         sudo cp -r vendor/lib/* /opt/ps5-payload-sdk/target/user/homebrew/lib/
         sudo cp -r vendor/include/* /opt/ps5-payload-sdk/target/user/homebrew/include/
-
-        echo "=== Verifying installed files ==="
-        ls -la /opt/ps5-payload-sdk/target/user/homebrew/lib/
-        ls -la /opt/ps5-payload-sdk/target/user/homebrew/include/curl/curl.h
+        ls /opt/ps5-payload-sdk/target/user/homebrew/include/curl/curl.h
 
     - name: Prepare source (case-insensitive)
       run: |
         SRC=$(find . -maxdepth 2 -iname "*.c" -type f | head -1)
         if [ -z "$SRC" ]; then
           echo "ERROR: No .c source file found!"
-          ls -la
           exit 1
         fi
-        echo "==> Found source: $SRC"
         if [ "$SRC" != "./main.c" ] && [ "$SRC" != "main.c" ]; then
           cp "$SRC" main.c
         fi
@@ -72,7 +61,9 @@ jobs:
         SRC := main.c
 
         CFLAGS += -O2 -Wall -Wextra -pthread -I$(HOMEBREW)/include
-        LDADD += -L$(HOMEBREW)/lib -lcurl -lpthread -lkernel_sys
+        LDADD += -L$(HOMEBREW)/lib -lcurl \
+                 -L$(TARGET)/lib -lssl -lcrypto \
+                 -lpthread -lkernel_sys
 
         all: $(BIN)
 
@@ -85,8 +76,6 @@ jobs:
 
         .PHONY: all clean
         EOF
-        echo "=== Generated Makefile ==="
-        cat Makefile
 
     - name: Build Payload
       run: |
