@@ -33,11 +33,27 @@ jobs:
           sudo cp -r vendor/include/* /opt/ps5-payload-sdk/target/user/homebrew/include/
         fi
 
-    - name: Prepare source
+    - name: Prepare source (with diagnostics)
       run: |
-        if [ -f main.c ] && [ ! -f ps5_download_manager.c ]; then
-          cp main.c ps5_download_manager.c
+        echo "=== Files in repository root ==="
+        ls -la
+        echo ""
+        echo "=== Searching for C source files ==="
+        find . -maxdepth 3 -name "*.c" -type f 2>/dev/null
+        echo ""
+        if [ ! -f main.c ]; then
+          if [ -f ps5_download_manager.c ]; then
+            echo "==> Renaming ps5_download_manager.c to main.c"
+            cp ps5_download_manager.c main.c
+          else
+            echo "ERROR: Neither main.c nor ps5_download_manager.c found!"
+            echo "Files available in root:"
+            ls -la
+            exit 1
+          fi
         fi
+        echo "==> main.c is ready ($(wc -l < main.c) lines)"
+        head -3 main.c
 
     - name: Write Makefile
       run: |
@@ -49,24 +65,24 @@ jobs:
         HOMEBREW := $(TARGET)/user/homebrew
 
         BIN := ps5_download_manager.elf
-        OBJS := ps5_download_manager.o
+        SRC := main.c
 
         CFLAGS += -O2 -Wall -Wextra -pthread -I$(HOMEBREW)/include
         LDADD += -L$(HOMEBREW)/lib -lcurl -lpthread -lkernel_sys
 
         all: $(BIN)
 
-        $(BIN): $(OBJS)
-        	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDADD)
-
-        %.o: %.c
-        	$(CC) $(CFLAGS) -c -o $@ $<
+        $(BIN): $(SRC)
+        	@echo "==> Compiling $< -> $@"
+        	$(CC) $(CFLAGS) -o $@ $< $(LDADD)
 
         clean:
-        	rm -f $(BIN) $(OBJS)
+        	rm -f $(BIN) *.o
 
         .PHONY: all clean
         EOF
+        echo "=== Generated Makefile ==="
+        cat Makefile
 
     - name: Build Payload
       run: |
