@@ -1,0 +1,34 @@
+name: Build PS5 Download Manager Payload
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+
+    - name: Install PS5 Payload SDK
+      run: |
+        wget -q https://github.com/ps5-payload-dev/sdk/releases/latest/download/ps5-payload-sdk.zip
+        sudo unzip -q -d /opt ps5-payload-sdk.zip
+        echo "PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk" >> $GITHUB_ENV
+
+    - name: Build Payload
+      run: |
+        make clean all
+
+    - name: Upload ELF as Artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: ps5-download-manager
+        path: ps5_download_manager.elf
+        if-no-files-found: error
