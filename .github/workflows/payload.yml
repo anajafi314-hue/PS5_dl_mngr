@@ -8,55 +8,39 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
 
     steps:
     - name: Checkout repository
       uses: actions/checkout@v4
 
-    - name: Install PS5 Payload SDK
+    - name: Install PS5 Payload SDK (toolchain)
       run: |
-        wget -q https://github.com/ps5-payload-dev/pacbrew-repo/releases/latest/download/ps5-payload-dev.tar.gz
-        sudo tar xf ps5-payload-dev.tar.gz -C /
+        # Download to /tmp (always writable by runner user)
+        wget -q https://github.com/ps5-payload-dev/sdk/releases/latest/download/ps5-payload-sdk.zip -O /tmp/sdk.zip
+        # sudo is required to extract to /opt
+        sudo unzip -q -d /opt /tmp/sdk.zip
         echo "PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk" >> $GITHUB_ENV
 
-    - name: Restore PacBrew ports cache
-      id: cache-ports-restore
-      uses: actions/cache/restore@v4
-      with:
-        path: /opt/ps5-payload-sdk/target/user/homebrew
-        key: pacbrew-ports-v0.40.2-${{ runner.os }}
-
-    - name: Download PacBrew ports (cache miss only)
-      if: steps.cache-ports-restore.outputs.cache-hit != 'true'
+    - name: Install vendor libraries from repository
       run: |
-        wget -q https://github.com/ps5-payload-dev/pacbrew-repo/releases/download/v0.40.2/ps5-payload-dev.tar.gz -O /tmp/pacbrew-ports.tar.gz
-        mkdir -p /tmp/ports
-        sudo tar xf /tmp/pacbrew-ports.tar.gz -C /tmp/ports
-        HOMEBREW=$(find /tmp/ports -type d -path '*/user/homebrew' | head -1)
-        sudo mkdir -p /opt/ps5-payload-sdk/target/user/homebrew
-        sudo cp -r "$HOMEBREW"/* /opt/ps5-payload-sdk/target/user/homebrew/
-        rm -rf /tmp/pacbrew-ports.tar.gz /tmp/ports
-
-    - name: Save PacBrew ports cache
-      if: steps.cache-ports-restore.outputs.cache-hit != 'true'
-      uses: actions/cache/save@v4
-      with:
-        path: /opt/ps5-payload-sdk/target/user/homebrew
-        key: pacbrew-ports-v0.40.2-${{ runner.os }}
-
-    - name: Probe libcurl dependencies (diagnostic)
-      run: |
-        echo "=== libcurl.pc content ==="
-        cat /opt/ps5-payload-sdk/target/user/homebrew/lib/pkgconfig/libcurl.pc 2>/dev/null || echo "(not found)"
-        echo ""
-        echo "=== pkg-config --cflags libcurl ==="
-        PKG_CONFIG_PATH=/opt/ps5-payload-sdk/target/user/homebrew/lib/pkgconfig \
-          /opt/ps5-payload-sdk/bin/prospero-pkg-config --cflags libcurl 2>&1 || echo "(failed)"
-        echo ""
-        echo "=== pkg-config --static --libs libcurl ==="
-        PKG_CONFIG_PATH=/opt/ps5-payload-sdk/target/user/homebrew/lib/pkgconfig \
-          /opt/ps5-payload-sdk/bin/prospero-pkg-config --static --libs libcurl 2>&1 || echo "(failed)"
+        if [ ! -f "vendor/lib/libcurl.a" ]; then
+          echo "ERROR: vendor/lib/libcurl.a not found in repository."
+          echo "Please extract libcurl.a from ps5-payload-dev.tar.gz on your phone"
+          echo "and commit it under vendor/lib/ in this repo."
+          exit 1
+        fi
+        echo "=== Installing vendor libraries ==="
+        # sudo mkdir is required for /opt paths
+        sudo mkdir -p /opt/ps5-payload-sdk/target/user/homebrew/lib
+        sudo mkdir -p /opt/ps5-payload-sdk/target/user/homebrew/include
+        # sudo cp is required to write into root-owned directories
+        sudo cp -r vendor/lib/* /opt/ps5-payload-sdk/target/user/homebrew/lib/
+        if [ -d "vendor/include" ] && [ "$(ls -A vendor/include 2>/dev/null)" ]; then
+          sudo cp -r vendor/include/* /opt/ps5-payload-sdk/target/user/homebrew/include/
+        fi
+        echo "=== Installed libraries ==="
+        ls -la /opt/ps5-payload-sdk/target/user/homebrew/lib/
 
     - name: Prepare source
       run: |
@@ -73,19 +57,9 @@ jobs:
         TARGET := $(PS5_PAYLOAD_SDK)/target
         HOMEBREW := $(TARGET)/user/homebrew
 
-        PKG_CONFIG_PATH := $(HOMEBREW)/lib/pkgconfig:$(TARGET)/lib/pkgconfig
-        export PKG_CONFIG_PATH
-
-        CURL_CFLAGS := $(shell $(PS5_PAYLOAD_SDK)/bin/prospero-pkg-config --cflags libcurl 2>/dev/null)
-        CURL_LIBS := $(shell $(PS5_PAYLOAD_SDK)/bin/prospero-pkg-config --static --libs libcurl 2>/dev/null)
-
-        ifeq ($(strip $(CURL_LIBS)),)
-        CURL_LIBS := -L$(HOMEBREW)/lib -lcurl
-        endif
-
         BIN := ps5_download_manager.elf
-        CFLAGS += -O2 -Wall -Wextra -pthread $(CURL_CFLAGS)
-        LDADD += $(CURL_LIBS) -lpthread -lkernel_sys
+        CFLAGS += -O2 -Wall -Wextra -pthread -I$(HOMEBREW)/include
+        LDADD += -L$(HOMEBREW)/lib -lcurl -lpthread -lkernel_sys
 
         all: $(BIN)
         EOF
