@@ -32,7 +32,6 @@ jobs:
         if [ -d "vendor/include" ] && [ "$(ls -A vendor/include 2>/dev/null)" ]; then
           sudo cp -r vendor/include/* /opt/ps5-payload-sdk/target/user/homebrew/include/
         fi
-        ls -la /opt/ps5-payload-sdk/target/user/homebrew/lib/
 
     - name: Prepare source
       run: |
@@ -50,18 +49,24 @@ jobs:
         HOMEBREW := $(TARGET)/user/homebrew
 
         BIN := ps5_download_manager.elf
+        OBJS := ps5_download_manager.o
+
         CFLAGS += -O2 -Wall -Wextra -pthread -I$(HOMEBREW)/include
         LDADD += -L$(HOMEBREW)/lib -lcurl -lpthread -lkernel_sys
 
         all: $(BIN)
 
+        $(BIN): $(OBJS)
+        	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDADD)
+
+        %.o: %.c
+        	$(CC) $(CFLAGS) -c -o $@ $<
+
         clean:
-        	rm -f $(BIN) *.o
+        	rm -f $(BIN) $(OBJS)
 
         .PHONY: all clean
         EOF
-        echo "=== Generated Makefile ==="
-        cat Makefile
 
     - name: Build Payload
       run: |
