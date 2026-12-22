@@ -22,38 +22,42 @@ jobs:
 
     - name: Install vendor libraries from repository
       run: |
+        echo "=== Repository vendor contents ==="
+        find vendor -type f 2>/dev/null || echo "(vendor directory missing)"
+
         if [ ! -f "vendor/lib/libcurl.a" ]; then
           echo "ERROR: vendor/lib/libcurl.a not found in repository."
           exit 1
         fi
+        if [ ! -f "vendor/include/curl/curl.h" ]; then
+          echo "ERROR: vendor/include/curl/curl.h not found in repository."
+          echo "Please extract the 'curl' include folder from ps5-payload-dev.tar.gz"
+          echo "and commit it under vendor/include/curl/ in this repo."
+          exit 1
+        fi
+
         sudo mkdir -p /opt/ps5-payload-sdk/target/user/homebrew/lib
         sudo mkdir -p /opt/ps5-payload-sdk/target/user/homebrew/include
         sudo cp -r vendor/lib/* /opt/ps5-payload-sdk/target/user/homebrew/lib/
-        if [ -d "vendor/include" ] && [ "$(ls -A vendor/include 2>/dev/null)" ]; then
-          sudo cp -r vendor/include/* /opt/ps5-payload-sdk/target/user/homebrew/include/
-        fi
+        sudo cp -r vendor/include/* /opt/ps5-payload-sdk/target/user/homebrew/include/
 
-    - name: Prepare source (with diagnostics)
+        echo "=== Verifying installed files ==="
+        ls -la /opt/ps5-payload-sdk/target/user/homebrew/lib/
+        ls -la /opt/ps5-payload-sdk/target/user/homebrew/include/curl/curl.h
+
+    - name: Prepare source (case-insensitive)
       run: |
-        echo "=== Files in repository root ==="
-        ls -la
-        echo ""
-        echo "=== Searching for C source files ==="
-        find . -maxdepth 3 -name "*.c" -type f 2>/dev/null
-        echo ""
-        if [ ! -f main.c ]; then
-          if [ -f ps5_download_manager.c ]; then
-            echo "==> Renaming ps5_download_manager.c to main.c"
-            cp ps5_download_manager.c main.c
-          else
-            echo "ERROR: Neither main.c nor ps5_download_manager.c found!"
-            echo "Files available in root:"
-            ls -la
-            exit 1
-          fi
+        SRC=$(find . -maxdepth 2 -iname "*.c" -type f | head -1)
+        if [ -z "$SRC" ]; then
+          echo "ERROR: No .c source file found!"
+          ls -la
+          exit 1
         fi
-        echo "==> main.c is ready ($(wc -l < main.c) lines)"
-        head -3 main.c
+        echo "==> Found source: $SRC"
+        if [ "$SRC" != "./main.c" ] && [ "$SRC" != "main.c" ]; then
+          cp "$SRC" main.c
+        fi
+        echo "==> main.c ready ($(wc -l < main.c) lines)"
 
     - name: Write Makefile
       run: |
