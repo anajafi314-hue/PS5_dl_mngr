@@ -1,5 +1,6 @@
 /*
- * PS5 Download Manager Payload - thread-diagnostic version
+ * PS5 Download Manager Payload - Final Version
+ * Target: PlayStation 5 (FreeBSD / Prospero), ps5-payload-dev/sdk
  */
 
 #define _GNU_SOURCE
@@ -56,6 +57,7 @@ static void dlm_log(const char *fmt, ...) {
     pthread_mutex_unlock(&g_log_mutex);
 }
 
+/* Only major events trigger a PS5 notification (startup, download start/complete/error) */
 static void ps5_notify(const char *fmt, ...) {
     notify_request_t req;
     memset(&req, 0, sizeof(req));
@@ -358,7 +360,6 @@ static int add_download_task(const char *url, const char *filename) {
     int id = t->id;
     pthread_mutex_unlock(&g_tasks_mutex);
 
-    /* Use explicit stack size for download thread */
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
@@ -436,40 +437,47 @@ static void build_status_json(char *buf, size_t bufsize) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Web UI                                                              */
+/* Web UI (embedded single-page mobile-first)                          */
 /* ------------------------------------------------------------------ */
 static const char WEB_UI[] =
-"<!DOCTYPE html><html><head><meta charset='utf-8'>"
-"<meta name='viewport' content='width=device-width,initial-scale=1'>"
-"<title>PS5 DM</title><style>"
+"<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>"
+"<meta name='viewport' content='width=device-width,initial-scale=1,"
+"maximum-scale=1,user-scalable=no'>"
+"<title>PS5 Download Manager</title><style>"
 ":root{--bg:#0b0f14;--card:#151b23;--fg:#e6edf3;--muted:#8b949e;"
 "--accent:#2f81f7;--ok:#3fb950;--warn:#d29922;--err:#f85149}"
 "*{box-sizing:border-box;margin:0;padding:0}"
-"body{background:var(--bg);color:var(--fg);font-family:sans-serif;"
-"padding:12px;font-size:15px}"
-"h1{font-size:1.25rem;margin-bottom:12px}"
+"body{background:var(--bg);color:var(--fg);font-family:-apple-system,"
+"BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;padding:12px;"
+"font-size:15px;line-height:1.45}"
+"h1{font-size:1.25rem;margin-bottom:12px;letter-spacing:-.02em}"
 ".form{display:flex;flex-direction:column;gap:8px;margin-bottom:16px}"
 "input{background:var(--card);border:1px solid #30363d;color:var(--fg);"
-"padding:12px;border-radius:8px;font-size:15px;width:100%}"
+"padding:12px;border-radius:8px;font-size:15px;outline:none;width:100%}"
+"input:focus{border-color:var(--accent)}"
 "button{background:var(--accent);color:#fff;border:none;padding:12px;"
 "border-radius:8px;font-size:15px;font-weight:600;cursor:pointer;width:100%}"
+"button:active{opacity:.75}"
 ".task{background:var(--card);border:1px solid #21262d;border-radius:12px;"
 "padding:12px;margin-bottom:10px}"
 ".task-head{display:flex;justify-content:space-between;gap:8px;margin-bottom:8px}"
-".fname{font-weight:600;word-break:break-all}"
-".status{font-size:.75rem;text-transform:uppercase;padding:2px 8px;"
-"border-radius:999px;background:#21262d}"
+".fname{font-weight:600;word-break:break-all;font-size:.95rem}"
+".status{font-size:.75rem;text-transform:uppercase;letter-spacing:.04em;"
+"padding:2px 8px;border-radius:999px;background:#21262d;"
+"color:var(--muted);white-space:nowrap}"
 ".status.downloading{color:var(--accent)}"
 ".status.completed{color:var(--ok)}"
 ".status.paused{color:var(--warn)}"
 ".status.error{color:var(--err)}"
 ".progress{height:8px;background:#21262d;border-radius:4px;overflow:hidden;"
 "margin-bottom:6px}"
-".bar{height:100%;background:var(--accent);border-radius:4px;transition:width .3s}"
+".bar{height:100%;background:linear-gradient(90deg,var(--accent),#58a6ff);"
+"border-radius:4px;transition:width .3s ease}"
 ".meta{display:flex;justify-content:space-between;font-size:.8rem;"
 "color:var(--muted);margin-bottom:8px}"
-".btns{display:flex;gap:8px}"
-".btn{width:auto;flex:1;padding:8px;font-size:.85rem;border-radius:6px}"
+".btns{display:flex;gap:8px;flex-wrap:wrap}"
+".btn{width:auto;flex:1;padding:8px 10px;font-size:.85rem;"
+"border-radius:6px;min-width:80px}"
 ".btn.pause{background:#30363d;color:var(--fg)}"
 ".btn.resume{background:var(--ok)}"
 ".btn.cancel{background:#3d1f1f;color:var(--err)}"
@@ -477,48 +485,54 @@ static const char WEB_UI[] =
 "</style></head><body>"
 "<h1>PS5 Download Manager</h1>"
 "<div class='form'>"
-"<input id='url' type='url' placeholder='Direct URL'>"
-"<input id='filename' placeholder='Filename (optional)'>"
+"<input id='url' type='url' placeholder='Paste direct download URL'"
+" autocomplete='off'>"
+"<input id='filename' type='text' placeholder='Filename (optional)'"
+" autocomplete='off'>"
 "<button onclick='addDownload()'>Add Download</button></div>"
-"<div id='tasks'><p class='empty'>No downloads.</p></div>"
+"<div id='tasks'><p class='empty'>No downloads yet.</p></div>"
 "<script>"
 "function addDownload(){"
-"const u=document.getElementById('url').value.trim();"
-"const f=document.getElementById('filename').value.trim();"
-"if(!u)return;"
-"const b='url='+encodeURIComponent(u)+'&filename='+encodeURIComponent(f);"
+"const url=document.getElementById('url').value.trim();"
+"const fn=document.getElementById('filename').value.trim();"
+"if(!url)return;"
+"const body='url='+encodeURIComponent(url)+'&filename='+encodeURIComponent(fn);"
 "fetch('/api/add',{method:'POST',headers:{'Content-Type':"
-"'application/x-www-form-urlencoded'},body:b}).then(poll);"
-"document.getElementById('url').value='';document.getElementById('filename').value='';"
+"'application/x-www-form-urlencoded'},body}).then(poll);"
+"document.getElementById('url').value='';"
+"document.getElementById('filename').value=''"
 "}"
-"function action(id,c){fetch('/api/action?id='+id+'&cmd='+c).then(poll)}"
+"function action(id,cmd){fetch('/api/action?id='+id+'&cmd='+cmd).then(poll)}"
 "function fmt(b){if(!b)return '0 B';const k=1024,s=['B','KB','MB','GB'];"
 "const i=Math.floor(Math.log(b)/Math.log(k));"
 "return (b/Math.pow(k,i)).toFixed(1)+' '+s[i]}"
 "function poll(){"
-"fetch('/api/status').then(r=>r.json()).then(ts=>{"
+"fetch('/api/status').then(r=>r.json()).then(tasks=>{"
 "const el=document.getElementById('tasks');"
-"if(!ts.length){el.innerHTML='<p class=empty>No downloads.</p>';return}"
-"el.innerHTML=ts.map(t=>{"
+"if(!tasks.length){el.innerHTML='<p class=\"empty\">No downloads yet.</p>';return}"
+"el.innerHTML=tasks.map(t=>{"
 "const p=t.percentage||0;"
 "const sp=t.speed_kbps>1024?(t.speed_kbps/1024).toFixed(1)+' MB/s':"
 "t.speed_kbps.toFixed(0)+' KB/s';"
 "let b='';"
 "if(t.status==='downloading')b=`<button class='btn pause'"
-"onclick='action(${t.id},\"pause\")'>Pause</button>"
-"<button class='btn cancel' onclick='action(${t.id},\"cancel\")'>Cancel</button>`;"
+" onclick='action(${t.id}, &quot;pause&quot;)'>Pause</button>"
+"<button class='btn cancel' onclick='action(${t.id}, &quot;cancel&quot;)'>"
+"Cancel</button>`;"
 "else if(t.status==='paused')b=`<button class='btn resume'"
-"onclick='action(${t.id},\"resume\")'>Resume</button>"
-"<button class='btn cancel' onclick='action(${t.id},\"cancel\")'>Cancel</button>`;"
-"else b=`<button class='btn cancel' onclick='action(${t.id},\"cancel\")'>"
-"Remove</button>`;"
-"return `<div class=task><div class=task-head>"
-"<span class=fname>${t.filename}</span>"
+" onclick='action(${t.id}, &quot;resume&quot;)'>Resume</button>"
+"<button class='btn cancel' onclick='action(${t.id}, &quot;cancel&quot;)'>"
+"Cancel</button>`;"
+"else b=`<button class='btn cancel'"
+" onclick='action(${t.id}, &quot;cancel&quot;)'>Remove</button>`;"
+"return `<div class='task'><div class='task-head'>"
+"<span class='fname'>${t.filename}</span>"
 "<span class='status ${t.status}'>${t.status}</span></div>"
-"<div class=progress><div class=bar style='width:${p}%'></div></div>"
-"<div class=meta><span>${fmt(t.downloaded_bytes)} / ${fmt(t.total_bytes)}</span>"
+"<div class='progress'><div class='bar' style='width:${p}%'></div></div>"
+"<div class='meta'><span>${fmt(t.downloaded_bytes)} / "
+"${fmt(t.total_bytes)}</span>"
 "<span>${t.status==='downloading'?sp:''}</span></div>"
-"<div class=btns>${b}</div></div>`"
+"<div class='btns'>${b}</div></div>`"
 "}).join('')"
 "}).catch(()=>{})"
 "}"
@@ -587,29 +601,22 @@ static void handle_action_req(int fd, const char *params) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Connection thread - heap-allocated buffer, detailed logging        */
+/* Connection thread                                                   */
 /* ------------------------------------------------------------------ */
 static void *connection_thread(void *arg) {
-    dlm_log("THREAD: entered (arg=%p)", arg);
-    if (!arg) { dlm_log("THREAD: arg is NULL!"); return NULL; }
+    if (!arg) return NULL;
     int fd = *(int *)arg;
-    dlm_log("THREAD: fd=%d", fd);
     free(arg);
-    dlm_log("THREAD: arg freed");
 
     struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
     char *req = malloc(16384);
-    if (!req) { dlm_log("THREAD: malloc req failed"); close(fd); return NULL; }
+    if (!req) { close(fd); return NULL; }
 
     ssize_t n = recv(fd, req, 16383, 0);
-    if (n <= 0) {
-        dlm_log("THREAD: recv failed n=%zd errno=%d", n, errno);
-        free(req); close(fd); return NULL;
-    }
+    if (n <= 0) { free(req); close(fd); return NULL; }
     req[n] = '\0';
-    dlm_log("THREAD: got %zd bytes", n);
 
     char method[16] = {0}, raw_path[1024] = {0};
     sscanf(req, "%15s %1023s", method, raw_path);
@@ -623,7 +630,11 @@ static void *connection_thread(void *arg) {
         path[plen] = '\0';
         query = q + 1;
     } else snprintf(path, sizeof(path), "%s", raw_path);
-    dlm_log("REQ: %s %s", method, path);
+
+    /* Skip logging for /api/status to keep the log readable */
+    if (strcmp(path, "/api/status") != 0) {
+        dlm_log("REQ: %s %s", method, path);
+    }
 
     if (strcmp(path, "/") == 0) {
         send_response(fd, 200, "text/html; charset=utf-8", WEB_UI);
@@ -651,16 +662,6 @@ static void *connection_thread(void *arg) {
 
     free(req);
     close(fd);
-    dlm_log("THREAD: done fd=%d", fd);
-    return NULL;
-}
-
-/* ------------------------------------------------------------------ */
-/* Self-test thread                                                    */
-/* ------------------------------------------------------------------ */
-static void *self_test_thread(void *arg) {
-    (void)arg;
-    dlm_log("SELF-TEST: thread is running!");
     return NULL;
 }
 
@@ -703,17 +704,14 @@ int main(void) {
 
     dlm_log("====================================");
     dlm_log("DLM START (pid=%d)", getpid());
-    ps5_notify("DLM: 1-boot");
 
     if (mkdir(DOWNLOAD_DIR, 0755) != 0 && errno != EEXIST) {
         dlm_log("mkdir fail err=%d", errno);
     }
-    ps5_notify("DLM: 2-mkdir");
 
     char ips[256] = {0};
     get_local_ips(ips, sizeof(ips));
     dlm_log("IPs: %s", ips);
-    ps5_notify("DLM: 3-ip=%s", ips);
 
     int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd < 0) {
@@ -746,23 +744,10 @@ int main(void) {
     }
 
     dlm_log("server listening on port %d", HTTP_PORT);
-    ps5_notify("DLM: 4-ready http://%s:%d", ips, HTTP_PORT);
 
-    /* --------- PTHREAD SELF-TEST --------- */
-    dlm_log("SELF-TEST: starting pthread test...");
-    pthread_t self_t;
-    int self_ret = pthread_create(&self_t, NULL, self_test_thread, NULL);
-    dlm_log("SELF-TEST: pthread_create returned %d", self_ret);
-    if (self_ret == 0) {
-        pthread_detach(self_t);
-        usleep(500000);  /* give thread 0.5s to run */
-        dlm_log("SELF-TEST: done (should have seen 'thread is running' above)");
-    } else {
-        dlm_log("SELF-TEST: PTHREAD_CREATE FAILED! pthread is broken");
-    }
-    /* --------- END SELF-TEST --------- */
+    /* Single startup notification */
+    ps5_notify("PS5 Download Manager\nhttp://%s:%d", ips, HTTP_PORT);
 
-    ps5_notify("DLM: 5-accept-loop");
     int loop_count = 0;
 
     for (;;) {
@@ -770,7 +755,7 @@ int main(void) {
         struct pollfd pfd = { .fd = listen_fd, .events = POLLIN, .revents = 0 };
         int pret = poll(&pfd, 1, 5000);
         if (pret == 0) {
-            if (loop_count % 6 == 0) dlm_log("heartbeat loop=%d", loop_count);
+            if (loop_count % 60 == 0) dlm_log("heartbeat loop=%d", loop_count);
             continue;
         }
         if (pret < 0) {
@@ -795,7 +780,6 @@ int main(void) {
         int *pfd_ptr = malloc(sizeof(int));
         if (!pfd_ptr) { dlm_log("malloc pfd failed"); close(client_fd); continue; }
         *pfd_ptr = client_fd;
-        dlm_log("about to pthread_create (stack=1MB, detached)");
 
         pthread_attr_t attr;
         pthread_attr_init(&attr);
@@ -804,13 +788,11 @@ int main(void) {
         pthread_t t;
         int pret2 = pthread_create(&t, &attr, connection_thread, pfd_ptr);
         pthread_attr_destroy(&attr);
-        dlm_log("pthread_create returned %d", pret2);
 
         if (pret2 != 0) {
-            dlm_log("pthread_create FAILED for connection, errno=%d", errno);
+            dlm_log("pthread_create FAILED for connection: %d", pret2);
             free(pfd_ptr);
             close(client_fd);
         }
-        ps5_notify("DLM: accepted from %s", client_ip);
     }
 }
