@@ -1,14 +1,15 @@
 /*
- * PS5 Download Manager Payload - Final Complete Version
+ * PS5 Download Manager Payload - Final Version with Parallel Downloads
  * Target: PlayStation 5 (FreeBSD / Prospero), ps5-payload-dev/sdk
  *
  * Features:
  *   - Threaded HTTP server with socket auto-recreation on error
  *   - libcurl with HTTP/2, 512KB buffer, 1MB TCP receive buffer
  *   - Atomic progress tracking (no mutex in hot path)
+ *   - Parallel multi-connection downloads (up to 8 chunks)
  *   - Correct resume handling with 416 fallback
  *   - No low-speed timeout (fixes large-file stalls)
- *   - Mobile-first web UI
+ *   - Mobile-first web UI with parallel selector
  */
 
 #define _GNU_SOURCE
@@ -21,6 +22,7 @@
 #include <time.h>
 #include <ctype.h>
 #include <signal.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <sys/types.h>
 #include <sys/stat.h>
@@ -36,6 +38,13 @@
 #define HTTP_PORT 8080
 #define DOWNLOAD_DIR "/data/ps5_downloads"
 #define LOG_FILE DOWNLOAD_DIR "/dlm.log"
+
+/* ------------------------------------------------------------------ */
+/* Parallel download configuration                                     */
+/* ------------------------------------------------------------------ */
+#define MAX_PARALLEL 8
+#define PARALLEL_THRESHOLD (5LL * 1024LL * 1024LL)  /* 5 MB minimum */
+#define DEFAULT_PARALLEL 4
 
 /* ------------------------------------------------------------------ */
 /* PS5 notification + file log                                         */
@@ -101,6 +110,9 @@ typedef struct {
     double speed_kbps;
     time_t last_update;
     long long last_bytes;
+
+    int parallel;
+    long long chunk_progress[MAX_PARALLEL];
 
     CURL *curl;
     FILE *fp;
@@ -214,7 +226,7 @@ static void curl_init_once(void) {
 }
 
 /* ------------------------------------------------------------------ */
-/* libcurl callbacks                                                   */
+/* libcurl callbacks for single-connection mode                        */
 /* ------------------------------------------------------------------ */
 static size_t write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
     download_task_t *task = (download_task_t *)userdata;
@@ -262,11 +274,271 @@ static int sockopt_cb(void *clientp, curl_socket_t fd, curlsocktype purpose) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Parallel download support                                           */
+/* ------------------------------------------------------------------ */
+struct probe_result {
+    long long file_size;
+    int supports_range;
+};
+
+static size_t probe_header_cb(char *buf, size_t size, size_t nitems, void *userdata) {
+    struct probe_result *pr = userdata;
+    size_t len = size * nitems;
+    if (len > 14 && strncasecmp(buf, "Content-Range:", 14) == 0) {
+        char *slash = strchr(buf, '/');
+        if (slash) {
+            long long sz = atoll(slash + 1);
+            if (sz > 0) {
+                pr->file_size = sz;
+                pr->supports_range = 1;
+            }
+        }
+    }
+    return len;
+}
+
+static size_t discard_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
+    (void)ptr; (void)userdata;
+    return size * nmemb;
+}
+
+typedef struct chunk_ctx {
+    download_task_t *task;
+    int index;
+    long long chunk_start;
+    long long chunk_end;
+    long long bytes_written;
+    int fd;
+    CURL *curl;
+} chunk_ctx_t;
+
+static size_t chunk_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
+    chunk_ctx_t *ctx = userdata;
+    size_t realsize = size * nmemb;
+    ssize_t n = pwrite(ctx->fd, ptr, realsize, ctx->chunk_start + ctx->bytes_written);
+    if (n != (ssize_t)realsize) return 0;
+    ctx->bytes_written += n;
+    __atomic_fetch_add(&ctx->task->downloaded_bytes, (long long)n, __ATOMIC_RELAXED);
+    return realsize;
+}
+
+static int chunk_progress_cb(void *clientp, curl_off_t dltotal, curl_off_t dlnow,
+                              curl_off_t ultotal, curl_off_t ulnow) {
+    (void)dltotal; (void)dlnow; (void)ultotal; (void)ulnow;
+    chunk_ctx_t *ctx = clientp;
+    if (ctx->task->cancel_flag || ctx->task->pause_flag) return 1;
+    time_t now = time(NULL);
+    if (now > ctx->task->last_update) {
+        double elapsed = difftime(now, ctx->task->last_update);
+        if (elapsed >= 1.0) {
+            long long total = __atomic_load_n(&ctx->task->downloaded_bytes,
+                                              __ATOMIC_RELAXED);
+            long long delta = total - ctx->task->last_bytes;
+            ctx->task->speed_kbps = (delta / elapsed) / 1024.0;
+            ctx->task->last_bytes = total;
+            ctx->task->last_update = now;
+        }
+    }
+    return 0;
+}
+
+static void *chunk_worker(void *arg) {
+    chunk_ctx_t *ctx = arg;
+    download_task_t *task = ctx->task;
+    ctx->curl = curl_easy_init();
+    if (!ctx->curl) return NULL;
+
+    char range[64];
+    snprintf(range, sizeof(range), "%lld-%lld",
+             ctx->chunk_start + ctx->bytes_written, ctx->chunk_end);
+
+    curl_easy_setopt(ctx->curl, CURLOPT_URL, task->url);
+    curl_easy_setopt(ctx->curl, CURLOPT_RANGE, range);
+    curl_easy_setopt(ctx->curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(ctx->curl, CURLOPT_SSL_VERIFYPEER, 0L);
+    curl_easy_setopt(ctx->curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    curl_easy_setopt(ctx->curl, CURLOPT_WRITEFUNCTION, chunk_write_cb);
+    curl_easy_setopt(ctx->curl, CURLOPT_WRITEDATA, ctx);
+    curl_easy_setopt(ctx->curl, CURLOPT_XFERINFOFUNCTION, chunk_progress_cb);
+    curl_easy_setopt(ctx->curl, CURLOPT_XFERINFODATA, ctx);
+    curl_easy_setopt(ctx->curl, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(ctx->curl, CURLOPT_BUFFERSIZE, 262144L);
+    curl_easy_setopt(ctx->curl, CURLOPT_TCP_NODELAY, 1L);
+    curl_easy_setopt(ctx->curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(ctx->curl, CURLOPT_TCP_KEEPALIVE, 1L);
+    curl_easy_setopt(ctx->curl, CURLOPT_USERAGENT,
+                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                     "AppleWebKit/537.36 (KHTML, like Gecko) "
+                     "Chrome/120.0.0.0 Safari/537.36");
+    curl_easy_setopt(ctx->curl, CURLOPT_CONNECTTIMEOUT, 30L);
+    curl_easy_setopt(ctx->curl, CURLOPT_LOW_SPEED_LIMIT, 0L);
+    curl_easy_setopt(ctx->curl, CURLOPT_LOW_SPEED_TIME, 0L);
+    curl_easy_setopt(ctx->curl, CURLOPT_SOCKOPTFUNCTION, sockopt_cb);
+
+    curl_easy_perform(ctx->curl);
+    curl_easy_cleanup(ctx->curl);
+    ctx->curl = NULL;
+
+    if (task->pause_flag) {
+        task->chunk_progress[ctx->index] = ctx->bytes_written;
+    }
+    return NULL;
+}
+
+/* Returns: 0=ok, 1=cancelled/paused, 2=error, -1=fallback to single */
+static int parallel_download(download_task_t *task) {
+    if (task->cancel_flag) return 1;
+    if (task->pause_flag) {
+        pthread_mutex_lock(&g_tasks_mutex);
+        task->status = TASK_PAUSED;
+        task->speed_kbps = 0.0;
+        pthread_mutex_unlock(&g_tasks_mutex);
+        return 1;
+    }
+
+    /* Probe server for range support and file size */
+    CURL *probe = curl_easy_init();
+    if (!probe) return -1;
+
+    struct probe_result pr;
+    memset(&pr, 0, sizeof(pr));
+
+    curl_easy_setopt(probe, CURLOPT_URL, task->url);
+    curl_easy_setopt(probe, CURLOPT_RANGE, "0-0");
+    curl_easy_setopt(probe, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(probe, CURLOPT_SSL_VERIFYPEER, 0L);
+    curl_easy_setopt(probe, CURLOPT_SSL_VERIFYHOST, 0L);
+    curl_easy_setopt(probe, CURLOPT_WRITEFUNCTION, discard_cb);
+    curl_easy_setopt(probe, CURLOPT_HEADERFUNCTION, probe_header_cb);
+    curl_easy_setopt(probe, CURLOPT_HEADERDATA, &pr);
+    curl_easy_setopt(probe, CURLOPT_TIMEOUT, 15L);
+    curl_easy_setopt(probe, CURLOPT_USERAGENT,
+                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                     "AppleWebKit/537.36 (KHTML, like Gecko) "
+                     "Chrome/120.0.0.0 Safari/537.36");
+
+    CURLcode res = curl_easy_perform(probe);
+    curl_easy_cleanup(probe);
+
+    if (res != CURLE_OK || !pr.supports_range || pr.file_size < PARALLEL_THRESHOLD) {
+        dlm_log("parallel: not eligible (res=%d range=%d size=%lld)",
+                (int)res, pr.supports_range, pr.file_size);
+        return -1;
+    }
+
+    dlm_log("parallel: file_size=%lld, chunks=%d", pr.file_size, task->parallel);
+
+    int fd = open(task->filepath, O_CREAT | O_RDWR, 0644);
+    if (fd < 0) {
+        dlm_log("parallel: open failed err=%d", errno);
+        return -1;
+    }
+
+    if (ftruncate(fd, pr.file_size) != 0) {
+        dlm_log("parallel: ftruncate failed err=%d", errno);
+        close(fd);
+        return -1;
+    }
+
+    pthread_mutex_lock(&g_tasks_mutex);
+    task->total_bytes = pr.file_size;
+    task->resume_offset = 0;
+    if (task->last_update == 0) {
+        __atomic_store_n(&task->downloaded_bytes, 0LL, __ATOMIC_RELAXED);
+        task->last_bytes = 0;
+    }
+    task->last_update = time(NULL);
+    pthread_mutex_unlock(&g_tasks_mutex);
+
+    int num_chunks = task->parallel;
+    if (num_chunks > MAX_PARALLEL) num_chunks = MAX_PARALLEL;
+    long long chunk_size = pr.file_size / num_chunks;
+
+    chunk_ctx_t *chunks[MAX_PARALLEL];
+    pthread_t threads[MAX_PARALLEL];
+    int thread_started[MAX_PARALLEL];
+    memset(chunks, 0, sizeof(chunks));
+    memset(thread_started, 0, sizeof(thread_started));
+
+    for (int i = 0; i < num_chunks; i++) {
+        long long cs = (long long)i * chunk_size;
+        long long ce = (i == num_chunks - 1) ? (pr.file_size - 1)
+                                              : (((long long)(i + 1) * chunk_size) - 1);
+        long long csize = ce - cs + 1;
+        if (task->chunk_progress[i] >= csize) {
+            dlm_log("parallel: chunk %d already done", i);
+            continue;
+        }
+        chunks[i] = calloc(1, sizeof(chunk_ctx_t));
+        if (!chunks[i]) {
+            for (int j = 0; j < i; j++) if (chunks[j]) free(chunks[j]);
+            close(fd);
+            return 2;
+        }
+        chunks[i]->task = task;
+        chunks[i]->index = i;
+        chunks[i]->chunk_start = cs;
+        chunks[i]->chunk_end = ce;
+        chunks[i]->bytes_written = task->chunk_progress[i];
+        chunks[i]->fd = fd;
+    }
+
+    for (int i = 0; i < num_chunks; i++) {
+        if (!chunks[i]) continue;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_JOINABLE);
+        pthread_attr_setstacksize(&attr, 512 * 1024);
+        if (pthread_create(&threads[i], &attr, chunk_worker, chunks[i]) == 0) {
+            thread_started[i] = 1;
+        }
+        pthread_attr_destroy(&attr);
+    }
+
+    for (int i = 0; i < num_chunks; i++) {
+        if (thread_started[i]) pthread_join(threads[i], NULL);
+    }
+
+    for (int i = 0; i < num_chunks; i++) if (chunks[i]) free(chunks[i]);
+    close(fd);
+
+    if (task->cancel_flag) {
+        unlink(task->filepath);
+        pthread_mutex_lock(&g_tasks_mutex);
+        task->status = TASK_CANCELLED;
+        __atomic_store_n(&task->downloaded_bytes, 0LL, __ATOMIC_RELAXED);
+        task->total_bytes = 0;
+        pthread_mutex_unlock(&g_tasks_mutex);
+        return 1;
+    }
+
+    if (task->pause_flag) {
+        pthread_mutex_lock(&g_tasks_mutex);
+        task->status = TASK_PAUSED;
+        task->speed_kbps = 0.0;
+        pthread_mutex_unlock(&g_tasks_mutex);
+        return 1;
+    }
+
+    long long total = __atomic_load_n(&task->downloaded_bytes, __ATOMIC_RELAXED);
+    if (total >= pr.file_size) {
+        pthread_mutex_lock(&g_tasks_mutex);
+        task->status = TASK_COMPLETED;
+        task->speed_kbps = 0.0;
+        pthread_mutex_unlock(&g_tasks_mutex);
+        return 0;
+    }
+
+    return 2;
+}
+
+/* ------------------------------------------------------------------ */
 /* Download worker                                                     */
 /* ------------------------------------------------------------------ */
 static void *download_worker(void *arg) {
     download_task_t *task = (download_task_t *)arg;
-    dlm_log("download_worker started id=%d", task->id);
+    dlm_log("download_worker started id=%d parallel=%d", task->id, task->parallel);
+
     while (!task->cancel_flag) {
         if (task->pause_flag) {
             pthread_mutex_lock(&g_tasks_mutex);
@@ -277,6 +549,28 @@ static void *download_worker(void *arg) {
             pthread_mutex_lock(&g_tasks_mutex);
             task->status = TASK_DOWNLOADING;
             pthread_mutex_unlock(&g_tasks_mutex);
+        }
+
+        /* Try parallel mode first */
+        if (task->parallel > 1) {
+            int pres = parallel_download(task);
+            if (pres == 0) {
+                ps5_notify("Download complete: %s", task->filename);
+                task->thread_running = 0;
+                dlm_log("download_worker ended id=%d (parallel complete)", task->id);
+                return NULL;
+            } else if (pres == 1) {
+                task->thread_running = 0;
+                dlm_log("download_worker ended id=%d (parallel paused/cancelled)", task->id);
+                return NULL;
+            } else if (pres == 2) {
+                ps5_notify("Download error (parallel): %s", task->filename);
+                task->thread_running = 0;
+                dlm_log("download_worker ended id=%d (parallel error)", task->id);
+                return NULL;
+            }
+            /* pres == -1: fall through to single-connection path */
+            dlm_log("worker id=%d: parallel unsupported, using single", task->id);
         }
 
         struct stat st;
@@ -329,12 +623,8 @@ static void *download_worker(void *arg) {
         curl_easy_setopt(task->curl, CURLOPT_CONNECTTIMEOUT, 30L);
         curl_easy_setopt(task->curl, CURLOPT_FAILONERROR, 0L);
         curl_easy_setopt(task->curl, CURLOPT_ERRORBUFFER, errbuf);
-
-        /* No low-speed timeout - allows large-file downloads with slow start */
         curl_easy_setopt(task->curl, CURLOPT_LOW_SPEED_LIMIT, 0L);
         curl_easy_setopt(task->curl, CURLOPT_LOW_SPEED_TIME, 0L);
-
-        /* Speed & reliability optimizations */
         curl_easy_setopt(task->curl, CURLOPT_BUFFERSIZE, 524288L);
         curl_easy_setopt(task->curl, CURLOPT_TCP_NODELAY, 1L);
         curl_easy_setopt(task->curl, CURLOPT_TCP_KEEPALIVE, 1L);
@@ -363,14 +653,11 @@ static void *download_worker(void *arg) {
         fclose(task->fp);
         task->fp = NULL;
 
-        /* Success */
         if (res == CURLE_OK && http_code >= 200 && http_code < 300) {
             pthread_mutex_lock(&g_tasks_mutex);
             task->status = TASK_COMPLETED;
             task->speed_kbps = 0.0;
-            if (task->total_bytes == 0) {
-                task->total_bytes = dl_now;
-            }
+            if (task->total_bytes == 0) task->total_bytes = dl_now;
             __atomic_store_n(&task->downloaded_bytes, task->total_bytes,
                              __ATOMIC_RELAXED);
             pthread_mutex_unlock(&g_tasks_mutex);
@@ -378,8 +665,6 @@ static void *download_worker(void *arg) {
             break;
         }
 
-        /* 416 Range Not Satisfiable: partial file corrupt or server no range.
-           Delete partial and restart from scratch. */
         if (http_code == 416 && existing > 0) {
             dlm_log("worker id=%d: 416 on resume (existing=%lld), restarting from 0",
                     task->id, existing);
@@ -387,7 +672,6 @@ static void *download_worker(void *arg) {
             continue;
         }
 
-        /* Cancelled/paused via callback */
         if (res == CURLE_ABORTED_BY_CALLBACK) {
             if (task->cancel_flag) {
                 unlink(task->filepath);
@@ -402,7 +686,6 @@ static void *download_worker(void *arg) {
             continue;
         }
 
-        /* Generic error */
         pthread_mutex_lock(&g_tasks_mutex);
         task->status = TASK_ERROR; task->speed_kbps = 0.0;
         pthread_mutex_unlock(&g_tasks_mutex);
@@ -418,7 +701,7 @@ static void *download_worker(void *arg) {
 /* ------------------------------------------------------------------ */
 /* Task control                                                        */
 /* ------------------------------------------------------------------ */
-static int add_download_task(const char *url, const char *filename) {
+static int add_download_task(const char *url, const char *filename, int parallel) {
     pthread_once(&g_curl_once, curl_init_once);
     if (g_curl_init_result != 0) {
         dlm_log("curl_global_init failed, aborting add");
@@ -426,7 +709,6 @@ static int add_download_task(const char *url, const char *filename) {
     }
     pthread_mutex_lock(&g_tasks_mutex);
 
-    /* Try to reuse a free slot */
     download_task_t *t = NULL;
     for (int i = 0; i < g_task_count; i++) {
         if (g_tasks[i].status == TASK_CANCELLED && !g_tasks[i].thread_running) {
@@ -463,6 +745,7 @@ static int add_download_task(const char *url, const char *filename) {
     snprintf(t->filepath, sizeof(t->filepath), "%s/%s", DOWNLOAD_DIR, t->filename);
     t->status = TASK_DOWNLOADING;
     t->thread_running = 1;
+    t->parallel = parallel;
     int id = t->id;
     pthread_mutex_unlock(&g_tasks_mutex);
 
@@ -560,9 +843,9 @@ static const char WEB_UI[] =
 "font-size:15px;line-height:1.45}"
 "h1{font-size:1.25rem;margin-bottom:12px;letter-spacing:-.02em}"
 ".form{display:flex;flex-direction:column;gap:8px;margin-bottom:16px}"
-"input{background:var(--card);border:1px solid #30363d;color:var(--fg);"
+"input,select{background:var(--card);border:1px solid #30363d;color:var(--fg);"
 "padding:12px;border-radius:8px;font-size:15px;outline:none;width:100%}"
-"input:focus{border-color:var(--accent)}"
+"input:focus,select:focus{border-color:var(--accent)}"
 "button{background:var(--accent);color:#fff;border:none;padding:12px;"
 "border-radius:8px;font-size:15px;font-weight:600;cursor:pointer;width:100%}"
 "button:active{opacity:.75}"
@@ -597,14 +880,22 @@ static const char WEB_UI[] =
 " autocomplete='off'>"
 "<input id='filename' type='text' placeholder='Filename (optional)'"
 " autocomplete='off'>"
+"<select id='parallel'>"
+"<option value='1'>Single connection</option>"
+"<option value='2'>2 parallel</option>"
+"<option value='4' selected>4 parallel (recommended)</option>"
+"<option value='8'>8 parallel</option>"
+"</select>"
 "<button onclick='addDownload()'>Add Download</button></div>"
 "<div id='tasks'><p class='empty'>No downloads yet.</p></div>"
 "<script>"
 "function addDownload(){"
 "const url=document.getElementById('url').value.trim();"
 "const fn=document.getElementById('filename').value.trim();"
+"const par=document.getElementById('parallel').value;"
 "if(!url)return;"
-"const body='url='+encodeURIComponent(url)+'&filename='+encodeURIComponent(fn);"
+"const body='url='+encodeURIComponent(url)+"
+"'&filename='+encodeURIComponent(fn)+'&parallel='+par;"
 "fetch('/api/add',{method:'POST',headers:{'Content-Type':"
 "'application/x-www-form-urlencoded'},body}).then(poll);"
 "document.getElementById('url').value='';"
@@ -678,7 +969,7 @@ static void send_response(int fd, int status_code, const char *ct, const char *b
 }
 
 static void handle_add(int fd, const char *params) {
-    char url_enc[2048] = {0}, fn_enc[512] = {0};
+    char url_enc[2048] = {0}, fn_enc[512] = {0}, par_s[16] = {0};
     char url[2048] = {0}, filename[256] = {0};
     if (!parse_query_param(params, "url", url_enc, sizeof(url_enc))) {
         send_response(fd, 400, "application/json", "{\"error\":\"missing url\"}");
@@ -687,7 +978,15 @@ static void handle_add(int fd, const char *params) {
     parse_query_param(params, "filename", fn_enc, sizeof(fn_enc));
     url_decode(url_enc, url, sizeof(url));
     url_decode(fn_enc, filename, sizeof(filename));
-    int id = add_download_task(url, filename);
+
+    int parallel = DEFAULT_PARALLEL;
+    if (parse_query_param(params, "parallel", par_s, sizeof(par_s))) {
+        parallel = atoi(par_s);
+        if (parallel < 1) parallel = 1;
+        if (parallel > MAX_PARALLEL) parallel = MAX_PARALLEL;
+    }
+
+    int id = add_download_task(url, filename, parallel);
     if (id < 0) {
         send_response(fd, 500, "application/json", "{\"error\":\"failed\"}");
         return;
@@ -804,7 +1103,7 @@ static void get_local_ips(char *out, size_t out_size) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Listen socket setup (used at startup and on recreation)             */
+/* Listen socket setup                                                 */
 /* ------------------------------------------------------------------ */
 static int setup_listen_socket(void) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -888,9 +1187,7 @@ int main(void) {
         int client_fd = accept(listen_fd, (struct sockaddr *)&client_addr, &client_len);
         if (client_fd < 0) {
             int e = errno;
-            if (e == EINTR || e == EAGAIN || e == EWOULDBLOCK) {
-                continue;
-            }
+            if (e == EINTR || e == EAGAIN || e == EWOULDBLOCK) continue;
             accept_err_count++;
             if (accept_err_count <= 5) {
                 dlm_log("accept fail err=%d (count=%d)", e, accept_err_count);
