@@ -1,6 +1,14 @@
 /*
- * PS5 Download Manager Payload - Optimized Final Version
+ * PS5 Download Manager Payload - Final Complete Version
  * Target: PlayStation 5 (FreeBSD / Prospero), ps5-payload-dev/sdk
+ *
+ * Features:
+ *   - Threaded HTTP server with socket auto-recreation on error
+ *   - libcurl with HTTP/2, 512KB buffer, 1MB TCP receive buffer
+ *   - Atomic progress tracking (no mutex in hot path)
+ *   - Correct resume handling with 416 fallback
+ *   - No low-speed timeout (fixes large-file stalls)
+ *   - Mobile-first web UI
  */
 
 #define _GNU_SOURCE
@@ -87,9 +95,9 @@ typedef struct {
     pthread_t thread;
     volatile int thread_running, cancel_flag, pause_flag;
 
-    long long resume_offset;     /* bytes on disk before this session */
-    long long downloaded_bytes;  /* total including resume_offset (atomic access) */
-    long long total_bytes;       /* full file size = resume_offset + remaining */
+    long long resume_offset;
+    long long downloaded_bytes;
+    long long total_bytes;
     double speed_kbps;
     time_t last_update;
     long long last_bytes;
@@ -206,14 +214,13 @@ static void curl_init_once(void) {
 }
 
 /* ------------------------------------------------------------------ */
-/* libcurl callbacks - OPTIMIZED                                       */
+/* libcurl callbacks                                                   */
 /* ------------------------------------------------------------------ */
 static size_t write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
     download_task_t *task = (download_task_t *)userdata;
     size_t realsize = size * nmemb;
     size_t written = fwrite(ptr, 1, realsize, task->fp);
     if (written != realsize) return 0;
-    /* Atomic add - no mutex needed. Safe on x86_64 for aligned 8-byte access. */
     __atomic_fetch_add(&task->downloaded_bytes, (long long)written, __ATOMIC_RELAXED);
     return written;
 }
@@ -225,11 +232,9 @@ static int progress_cb(void *clientp, curl_off_t dltotal, curl_off_t dlnow,
     if (task->cancel_flag || task->pause_flag) return 1;
 
     time_t now = time(NULL);
-    /* Early return - skip mutex if we already updated this second */
     if (now == task->last_update) return 0;
 
     pthread_mutex_lock(&g_tasks_mutex);
-    /* Correct total: resume_offset + remaining bytes */
     if (dltotal > 0) {
         task->total_bytes = task->resume_offset + (long long)dltotal;
     }
@@ -246,6 +251,14 @@ static int progress_cb(void *clientp, curl_off_t dltotal, curl_off_t dlnow,
     }
     pthread_mutex_unlock(&g_tasks_mutex);
     return 0;
+}
+
+/* Custom socket options: larger TCP receive buffer for high-speed downloads */
+static int sockopt_cb(void *clientp, curl_socket_t fd, curlsocktype purpose) {
+    (void)clientp; (void)purpose;
+    int bufsize = 1024 * 1024;
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufsize, sizeof(bufsize));
+    return CURL_SOCKOPT_OK;
 }
 
 /* ------------------------------------------------------------------ */
@@ -278,12 +291,12 @@ static void *download_worker(void *arg) {
 
         task->fp = fopen(task->filepath, "ab");
         if (!task->fp) {
+            dlm_log("fopen failed err=%d", errno);
             pthread_mutex_lock(&g_tasks_mutex);
             task->status = TASK_ERROR;
             pthread_mutex_unlock(&g_tasks_mutex);
             break;
         }
-        /* Large file buffer - reduces write() syscalls */
         setvbuf(task->fp, NULL, _IOFBF, 131072);
 
         task->curl = curl_easy_init();
@@ -294,8 +307,13 @@ static void *download_worker(void *arg) {
             pthread_mutex_unlock(&g_tasks_mutex);
             break;
         }
+
+        char errbuf[CURL_ERROR_SIZE];
+        errbuf[0] = 0;
+
         curl_easy_setopt(task->curl, CURLOPT_URL, task->url);
         curl_easy_setopt(task->curl, CURLOPT_FOLLOWLOCATION, 1L);
+        curl_easy_setopt(task->curl, CURLOPT_MAXREDIRS, 10L);
         curl_easy_setopt(task->curl, CURLOPT_SSL_VERIFYPEER, 0L);
         curl_easy_setopt(task->curl, CURLOPT_SSL_VERIFYHOST, 0L);
         curl_easy_setopt(task->curl, CURLOPT_WRITEFUNCTION, write_cb);
@@ -304,39 +322,72 @@ static void *download_worker(void *arg) {
         curl_easy_setopt(task->curl, CURLOPT_XFERINFODATA, task);
         curl_easy_setopt(task->curl, CURLOPT_NOPROGRESS, 0L);
         curl_easy_setopt(task->curl, CURLOPT_RESUME_FROM_LARGE, (curl_off_t)existing);
-        curl_easy_setopt(task->curl, CURLOPT_USERAGENT, "PS5-DownloadManager/1.0");
+        curl_easy_setopt(task->curl, CURLOPT_USERAGENT,
+                         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                         "AppleWebKit/537.36 (KHTML, like Gecko) "
+                         "Chrome/120.0.0.0 Safari/537.36");
         curl_easy_setopt(task->curl, CURLOPT_CONNECTTIMEOUT, 30L);
-        curl_easy_setopt(task->curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
-        curl_easy_setopt(task->curl, CURLOPT_LOW_SPEED_TIME, 60L);
         curl_easy_setopt(task->curl, CURLOPT_FAILONERROR, 0L);
-        /* --- Throughput optimizations --- */
-        curl_easy_setopt(task->curl, CURLOPT_BUFFERSIZE, 262144L);   /* 256KB */
-        curl_easy_setopt(task->curl, CURLOPT_TCP_NODELAY, 1L);
-        curl_easy_setopt(task->curl, CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(task->curl, CURLOPT_ERRORBUFFER, errbuf);
 
+        /* No low-speed timeout - allows large-file downloads with slow start */
+        curl_easy_setopt(task->curl, CURLOPT_LOW_SPEED_LIMIT, 0L);
+        curl_easy_setopt(task->curl, CURLOPT_LOW_SPEED_TIME, 0L);
+
+        /* Speed & reliability optimizations */
+        curl_easy_setopt(task->curl, CURLOPT_BUFFERSIZE, 524288L);
+        curl_easy_setopt(task->curl, CURLOPT_TCP_NODELAY, 1L);
+        curl_easy_setopt(task->curl, CURLOPT_TCP_KEEPALIVE, 1L);
+        curl_easy_setopt(task->curl, CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(task->curl, CURLOPT_SOCKOPTFUNCTION, sockopt_cb);
+        curl_easy_setopt(task->curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS);
+
+        dlm_log("worker id=%d: curl start existing=%lld url=%s",
+                task->id, existing, task->url);
         CURLcode res = curl_easy_perform(task->curl);
         long http_code = 0;
         curl_easy_getinfo(task->curl, CURLINFO_RESPONSE_CODE, &http_code);
+        long long dl_now = __atomic_load_n(&task->downloaded_bytes, __ATOMIC_RELAXED);
+
+        if (res != CURLE_OK) {
+            dlm_log("worker id=%d: CURL ERROR code=%d (%s) http=%ld errbuf='%s' downloaded=%lld",
+                    task->id, (int)res, curl_easy_strerror(res),
+                    http_code, errbuf, dl_now);
+        } else {
+            dlm_log("worker id=%d: done http=%ld downloaded=%lld",
+                    task->id, http_code, dl_now);
+        }
+
         curl_easy_cleanup(task->curl);
         task->curl = NULL;
         fclose(task->fp);
         task->fp = NULL;
 
+        /* Success */
         if (res == CURLE_OK && http_code >= 200 && http_code < 300) {
             pthread_mutex_lock(&g_tasks_mutex);
             task->status = TASK_COMPLETED;
             task->speed_kbps = 0.0;
+            if (task->total_bytes == 0) {
+                task->total_bytes = dl_now;
+            }
             __atomic_store_n(&task->downloaded_bytes, task->total_bytes,
                              __ATOMIC_RELAXED);
-            if (task->total_bytes == 0) {
-                long long d = __atomic_load_n(&task->downloaded_bytes,
-                                              __ATOMIC_RELAXED);
-                task->total_bytes = d;
-            }
             pthread_mutex_unlock(&g_tasks_mutex);
             ps5_notify("Download complete: %s", task->filename);
             break;
         }
+
+        /* 416 Range Not Satisfiable: partial file corrupt or server no range.
+           Delete partial and restart from scratch. */
+        if (http_code == 416 && existing > 0) {
+            dlm_log("worker id=%d: 416 on resume (existing=%lld), restarting from 0",
+                    task->id, existing);
+            unlink(task->filepath);
+            continue;
+        }
+
+        /* Cancelled/paused via callback */
         if (res == CURLE_ABORTED_BY_CALLBACK) {
             if (task->cancel_flag) {
                 unlink(task->filepath);
@@ -350,10 +401,13 @@ static void *download_worker(void *arg) {
             }
             continue;
         }
+
+        /* Generic error */
         pthread_mutex_lock(&g_tasks_mutex);
         task->status = TASK_ERROR; task->speed_kbps = 0.0;
         pthread_mutex_unlock(&g_tasks_mutex);
-        ps5_notify("Download error (%d): %s", (int)res, task->filename);
+        ps5_notify("Download error (%d, http=%ld): %s",
+                   (int)res, http_code, task->filename);
         break;
     }
     task->thread_running = 0;
@@ -372,7 +426,7 @@ static int add_download_task(const char *url, const char *filename) {
     }
     pthread_mutex_lock(&g_tasks_mutex);
 
-    /* Try to reuse a free slot: cancelled first, then completed */
+    /* Try to reuse a free slot */
     download_task_t *t = NULL;
     for (int i = 0; i < g_task_count; i++) {
         if (g_tasks[i].status == TASK_CANCELLED && !g_tasks[i].thread_running) {
@@ -491,7 +545,7 @@ static void build_status_json(char *buf, size_t bufsize) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Web UI (embedded)                                                   */
+/* Web UI                                                              */
 /* ------------------------------------------------------------------ */
 static const char WEB_UI[] =
 "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>"
@@ -685,7 +739,6 @@ static void *connection_thread(void *arg) {
         query = q + 1;
     } else snprintf(path, sizeof(path), "%s", raw_path);
 
-    /* Skip logging for /api/status to keep the log readable */
     if (strcmp(path, "/api/status") != 0) {
         dlm_log("REQ: %s %s", method, path);
     }
@@ -751,6 +804,40 @@ static void get_local_ips(char *out, size_t out_size) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Listen socket setup (used at startup and on recreation)             */
+/* ------------------------------------------------------------------ */
+static int setup_listen_socket(void) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        dlm_log("socket() failed err=%d", errno);
+        return -1;
+    }
+
+    int opt = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons(HTTP_PORT);
+
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        dlm_log("bind() failed err=%d", errno);
+        close(fd);
+        return -1;
+    }
+
+    if (listen(fd, 16) < 0) {
+        dlm_log("listen() failed err=%d", errno);
+        close(fd);
+        return -1;
+    }
+
+    return fd;
+}
+
+/* ------------------------------------------------------------------ */
 /* Main                                                                */
 /* ------------------------------------------------------------------ */
 int main(void) {
@@ -767,33 +854,9 @@ int main(void) {
     get_local_ips(ips, sizeof(ips));
     dlm_log("IPs: %s", ips);
 
-    int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+    int listen_fd = setup_listen_socket();
     if (listen_fd < 0) {
-        dlm_log("socket fail err=%d", errno);
-        ps5_notify("DLM: socket err=%d", errno);
-        return 1;
-    }
-
-    int opt = 1;
-    setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port = htons(HTTP_PORT);
-
-    if (bind(listen_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        dlm_log("bind fail err=%d", errno);
-        ps5_notify("DLM: bind err=%d", errno);
-        close(listen_fd);
-        return 1;
-    }
-
-    if (listen(listen_fd, 16) < 0) {
-        dlm_log("listen fail err=%d", errno);
-        ps5_notify("DLM: listen err=%d", errno);
-        close(listen_fd);
+        ps5_notify("DLM: socket setup failed");
         return 1;
     }
 
@@ -801,9 +864,11 @@ int main(void) {
     ps5_notify("PS5 Download Manager\nhttp://%s:%d", ips, HTTP_PORT);
 
     int loop_count = 0;
+    int accept_err_count = 0;
 
     for (;;) {
         loop_count++;
+
         struct pollfd pfd = { .fd = listen_fd, .events = POLLIN, .revents = 0 };
         int pret = poll(&pfd, 1, 5000);
         if (pret == 0) {
@@ -811,8 +876,9 @@ int main(void) {
             continue;
         }
         if (pret < 0) {
-            dlm_log("poll err=%d", errno);
-            if (errno == EINTR) continue;
+            int e = errno;
+            if (e == EINTR) continue;
+            dlm_log("poll err=%d", e);
             usleep(100000);
             continue;
         }
@@ -821,10 +887,35 @@ int main(void) {
         socklen_t client_len = sizeof(client_addr);
         int client_fd = accept(listen_fd, (struct sockaddr *)&client_addr, &client_len);
         if (client_fd < 0) {
-            dlm_log("accept fail err=%d", errno);
-            usleep(100000);
+            int e = errno;
+            if (e == EINTR || e == EAGAIN || e == EWOULDBLOCK) {
+                continue;
+            }
+            accept_err_count++;
+            if (accept_err_count <= 5) {
+                dlm_log("accept fail err=%d (count=%d)", e, accept_err_count);
+            }
+            if (accept_err_count >= 3) {
+                dlm_log("socket appears dead after %d errors, recreating...",
+                        accept_err_count);
+                close(listen_fd);
+                listen_fd = -1;
+                sleep(1);
+                listen_fd = setup_listen_socket();
+                if (listen_fd < 0) {
+                    dlm_log("socket recreate failed, retrying in 5s");
+                    sleep(5);
+                } else {
+                    dlm_log("socket recreated successfully");
+                    accept_err_count = 0;
+                }
+            } else {
+                usleep(100000);
+            }
             continue;
         }
+        accept_err_count = 0;
+
         char client_ip[32] = "?";
         inet_ntop(AF_INET, &client_addr.sin_addr, client_ip, sizeof(client_ip));
         dlm_log("ACCEPT from %s fd=%d loop=%d", client_ip, client_fd, loop_count);
