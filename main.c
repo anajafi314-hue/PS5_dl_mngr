@@ -1,21 +1,13 @@
 /*
- * PS5 Download Manager Payload - Final Version with Parallel Downloads
+ * PS5 Download Manager Payload - Final Version
  * Target: PlayStation 5 (FreeBSD / Prospero), ps5-payload-dev/sdk
- *
- * Features:
- *   - Threaded HTTP server with socket auto-recreation on error
- *   - libcurl with HTTP/2, 512KB buffer, 1MB TCP receive buffer
- *   - Atomic progress tracking (no mutex in hot path)
- *   - Parallel multi-connection downloads (up to 8 chunks)
- *   - Correct resume handling with 416 fallback
- *   - No low-speed timeout (fixes large-file stalls)
- *   - Mobile-first web UI with parallel selector
  */
 
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <stdarg.h>
 #include <unistd.h>
 #include <errno.h>
@@ -39,11 +31,8 @@
 #define DOWNLOAD_DIR "/data/ps5_downloads"
 #define LOG_FILE DOWNLOAD_DIR "/dlm.log"
 
-/* ------------------------------------------------------------------ */
-/* Parallel download configuration                                     */
-/* ------------------------------------------------------------------ */
 #define MAX_PARALLEL 8
-#define PARALLEL_THRESHOLD (5LL * 1024LL * 1024LL)  /* 5 MB minimum */
+#define PARALLEL_THRESHOLD (5LL * 1024LL * 1024LL)
 #define DEFAULT_PARALLEL 4
 
 /* ------------------------------------------------------------------ */
@@ -265,7 +254,6 @@ static int progress_cb(void *clientp, curl_off_t dltotal, curl_off_t dlnow,
     return 0;
 }
 
-/* Custom socket options: larger TCP receive buffer for high-speed downloads */
 static int sockopt_cb(void *clientp, curl_socket_t fd, curlsocktype purpose) {
     (void)clientp; (void)purpose;
     int bufsize = 1024 * 1024;
@@ -284,6 +272,7 @@ struct probe_result {
 static size_t probe_header_cb(char *buf, size_t size, size_t nitems, void *userdata) {
     struct probe_result *pr = userdata;
     size_t len = size * nitems;
+    dlm_log("probe hdr: %.*s", (int)(len > 80 ? 80 : len), buf);
     if (len > 14 && strncasecmp(buf, "Content-Range:", 14) == 0) {
         char *slash = strchr(buf, '/');
         if (slash) {
@@ -371,23 +360,33 @@ static void *chunk_worker(void *arg) {
                      "AppleWebKit/537.36 (KHTML, like Gecko) "
                      "Chrome/120.0.0.0 Safari/537.36");
     curl_easy_setopt(ctx->curl, CURLOPT_CONNECTTIMEOUT, 30L);
-    curl_easy_setopt(ctx->curl, CURLOPT_LOW_SPEED_LIMIT, 0L);
-    curl_easy_setopt(ctx->curl, CURLOPT_LOW_SPEED_TIME, 0L);
+    curl_easy_setopt(ctx->curl, CURLOPT_LOW_SPEED_LIMIT, 100L);
+    curl_easy_setopt(ctx->curl, CURLOPT_LOW_SPEED_TIME, 30L);
     curl_easy_setopt(ctx->curl, CURLOPT_SOCKOPTFUNCTION, sockopt_cb);
 
-    curl_easy_perform(ctx->curl);
+    CURLcode res = curl_easy_perform(ctx->curl);
+    long http_code = 0;
+    curl_easy_getinfo(ctx->curl, CURLINFO_RESPONSE_CODE, &http_code);
     curl_easy_cleanup(ctx->curl);
     ctx->curl = NULL;
 
-    if (task->pause_flag) {
-        task->chunk_progress[ctx->index] = ctx->bytes_written;
-    }
+    dlm_log("chunk %d/%d: res=%d http=%ld written=%lld",
+            ctx->index, task->parallel, (int)res, http_code, ctx->bytes_written);
+
+    task->chunk_progress[ctx->index] = ctx->bytes_written;
     return NULL;
 }
 
-/* Returns: 0=ok, 1=cancelled/paused, 2=error, -1=fallback to single */
 static int parallel_download(download_task_t *task) {
-    if (task->cancel_flag) return 1;
+    if (task->cancel_flag) {
+        unlink(task->filepath);
+        pthread_mutex_lock(&g_tasks_mutex);
+        task->status = TASK_CANCELLED;
+        __atomic_store_n(&task->downloaded_bytes, 0LL, __ATOMIC_RELAXED);
+        task->total_bytes = 0;
+        pthread_mutex_unlock(&g_tasks_mutex);
+        return 1;
+    }
     if (task->pause_flag) {
         pthread_mutex_lock(&g_tasks_mutex);
         task->status = TASK_PAUSED;
@@ -396,7 +395,6 @@ static int parallel_download(download_task_t *task) {
         return 1;
     }
 
-    /* Probe server for range support and file size */
     CURL *probe = curl_easy_init();
     if (!probe) return -1;
 
@@ -411,18 +409,26 @@ static int parallel_download(download_task_t *task) {
     curl_easy_setopt(probe, CURLOPT_WRITEFUNCTION, discard_cb);
     curl_easy_setopt(probe, CURLOPT_HEADERFUNCTION, probe_header_cb);
     curl_easy_setopt(probe, CURLOPT_HEADERDATA, &pr);
-    curl_easy_setopt(probe, CURLOPT_TIMEOUT, 15L);
+    curl_easy_setopt(probe, CURLOPT_TIMEOUT, 8L);
+    curl_easy_setopt(probe, CURLOPT_LOW_SPEED_LIMIT, 100L);
+    curl_easy_setopt(probe, CURLOPT_LOW_SPEED_TIME, 5L);
+    curl_easy_setopt(probe, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(probe, CURLOPT_USERAGENT,
                      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                      "AppleWebKit/537.36 (KHTML, like Gecko) "
                      "Chrome/120.0.0.0 Safari/537.36");
 
     CURLcode res = curl_easy_perform(probe);
+    long probe_http = 0;
+    curl_easy_getinfo(probe, CURLINFO_RESPONSE_CODE, &probe_http);
     curl_easy_cleanup(probe);
 
+    dlm_log("probe: res=%d (%s) http=%ld size=%lld range=%d",
+            (int)res, curl_easy_strerror(res), probe_http,
+            pr.file_size, pr.supports_range);
+
     if (res != CURLE_OK || !pr.supports_range || pr.file_size < PARALLEL_THRESHOLD) {
-        dlm_log("parallel: not eligible (res=%d range=%d size=%lld)",
-                (int)res, pr.supports_range, pr.file_size);
+        dlm_log("parallel: not eligible - falling back to single");
         return -1;
     }
 
@@ -481,6 +487,8 @@ static int parallel_download(download_task_t *task) {
         chunks[i]->chunk_end = ce;
         chunks[i]->bytes_written = task->chunk_progress[i];
         chunks[i]->fd = fd;
+        dlm_log("parallel: chunk %d range=%lld-%lld resume=%lld",
+                i, cs, ce, task->chunk_progress[i]);
     }
 
     for (int i = 0; i < num_chunks; i++) {
@@ -521,6 +529,7 @@ static int parallel_download(download_task_t *task) {
     }
 
     long long total = __atomic_load_n(&task->downloaded_bytes, __ATOMIC_RELAXED);
+    dlm_log("parallel: done total=%lld file_size=%lld", total, pr.file_size);
     if (total >= pr.file_size) {
         pthread_mutex_lock(&g_tasks_mutex);
         task->status = TASK_COMPLETED;
@@ -538,6 +547,8 @@ static int parallel_download(download_task_t *task) {
 static void *download_worker(void *arg) {
     download_task_t *task = (download_task_t *)arg;
     dlm_log("download_worker started id=%d parallel=%d", task->id, task->parallel);
+    dlm_log("worker id=%d: parallel=%d threshold=%lld",
+            task->id, task->parallel, PARALLEL_THRESHOLD);
 
     while (!task->cancel_flag) {
         if (task->pause_flag) {
@@ -551,7 +562,6 @@ static void *download_worker(void *arg) {
             pthread_mutex_unlock(&g_tasks_mutex);
         }
 
-        /* Try parallel mode first */
         if (task->parallel > 1) {
             int pres = parallel_download(task);
             if (pres == 0) {
@@ -569,7 +579,6 @@ static void *download_worker(void *arg) {
                 dlm_log("download_worker ended id=%d (parallel error)", task->id);
                 return NULL;
             }
-            /* pres == -1: fall through to single-connection path */
             dlm_log("worker id=%d: parallel unsupported, using single", task->id);
         }
 
