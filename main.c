@@ -1,5 +1,5 @@
 /*
- * PS5 Download Manager Payload - With Live Log Viewer
+ * PS5 Download Manager Payload - Final with Export
  * Target: PlayStation 5 (FreeBSD / Prospero), ps5-payload-dev/sdk
  */
 
@@ -37,7 +37,7 @@
 #define MAX_RETRIES 3
 
 /* ------------------------------------------------------------------ */
-/* Diagnostic logging system                                           */
+/* Diagnostic logging                                                  */
 /* ------------------------------------------------------------------ */
 typedef enum { LOG_DEBUG = 0, LOG_INFO = 1, LOG_WARN = 2, LOG_ERROR = 3 } log_level_t;
 #define LOG_FILE_MAX_SIZE (2 * 1024 * 1024)
@@ -95,7 +95,7 @@ static void ps5_notify(const char *fmt, ...) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Shared CURL handle                                                  */
+/* Shared CURL                                                         */
 /* ------------------------------------------------------------------ */
 static pthread_once_t g_curl_once = PTHREAD_ONCE_INIT;
 static int g_curl_init_result = -1;
@@ -152,6 +152,8 @@ typedef struct {
     long long last_bytes;
     time_t last_speed_log;
     time_t start_time;
+    time_t pause_start;
+    long long total_paused;
     int parallel;
     long long chunk_progress[MAX_PARALLEL];
     volatile int chunk_error;
@@ -305,7 +307,7 @@ static int load_meta(download_task_t *task, long long *file_size_out) {
 }
 
 /* ------------------------------------------------------------------ */
-/* curl callbacks - single                                             */
+/* curl callbacks                                                      */
 /* ------------------------------------------------------------------ */
 static size_t write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
     download_task_t *task = (download_task_t *)userdata;
@@ -469,7 +471,6 @@ static void *chunk_worker(void *arg) {
     ctx->curl = curl_easy_init();
     if (!ctx->curl) {
         __atomic_store_n(&task->chunk_error, 1, __ATOMIC_RELAXED);
-        LOG_ERROR("CHUNK-%d: TASK-%d curl_init failed", ctx->index, task->id);
         return NULL;
     }
     const char *url_to_use = task->final_url[0] ? task->final_url : task->url;
@@ -494,7 +495,7 @@ static void *chunk_worker(void *arg) {
                      "Chrome/120.0.0.0 Safari/537.36");
     curl_easy_setopt(ctx->curl, CURLOPT_CONNECTTIMEOUT, 30L);
     curl_easy_setopt(ctx->curl, CURLOPT_LOW_SPEED_LIMIT, 100L);
-    curl_easy_setopt(ctx->curl, CURLOPT_LOW_SPEED_TIME, 30L);
+    curl_easy_setopt(ctx->curl, CURLOPT_LOW_SPEED_TIME, 90L);   /* FIX: 30 → 90 */
     curl_easy_setopt(ctx->curl, CURLOPT_SOCKOPTFUNCTION, sockopt_cb);
     if (g_curlsh) curl_easy_setopt(ctx->curl, CURLOPT_SHARE, g_curlsh);
 
@@ -558,6 +559,7 @@ static int parallel_download(download_task_t *task) {
         save_meta(task, task->total_bytes);
         pthread_mutex_lock(&g_tasks_mutex);
         task->status = TASK_PAUSED; task->speed_kbps = 0.0;
+        if (task->pause_start == 0) task->pause_start = time(NULL);
         pthread_mutex_unlock(&g_tasks_mutex);
         return 1;
     }
@@ -691,6 +693,7 @@ static int parallel_download(download_task_t *task) {
         save_meta(task, pr.file_size);
         pthread_mutex_lock(&g_tasks_mutex);
         task->status = TASK_PAUSED; task->speed_kbps = 0.0;
+        if (task->pause_start == 0) task->pause_start = time(NULL);
         pthread_mutex_unlock(&g_tasks_mutex);
         return 1;
     }
@@ -721,6 +724,7 @@ static void *download_worker(void *arg) {
         if (task->pause_flag) {
             pthread_mutex_lock(&g_tasks_mutex);
             task->status = TASK_PAUSED; task->speed_kbps = 0.0;
+            if (task->pause_start == 0) task->pause_start = time(NULL);
             pthread_mutex_unlock(&g_tasks_mutex);
             LOG_INFO("TASK-%d: paused", task->id);
             while (task->pause_flag && !task->cancel_flag) usleep(100000);
@@ -734,9 +738,10 @@ static void *download_worker(void *arg) {
         if (task->parallel > 1) {
             int pres = parallel_download(task);
             if (pres == 0) {
-                time_t elapsed = time(NULL) - task->start_time;
+                time_t elapsed = (time(NULL) - task->start_time) - task->total_paused;
+                if (elapsed <= 0) elapsed = 1;
                 char sz[32];
-                long long avg = elapsed > 0 ? (task->total_bytes / elapsed) / 1024 : 0;
+                long long avg = (task->total_bytes / elapsed) / 1024;
                 LOG_INFO("TASK-%d COMPLETE (parallel): size=%s elapsed=%llds avg=%lldKB/s",
                          task->id, fmt_size(task->total_bytes, sz, sizeof(sz)),
                          (long long)elapsed, avg);
@@ -782,7 +787,6 @@ static void *download_worker(void *arg) {
             task->curl = curl_easy_init();
             if (!task->curl) {
                 fclose(task->fp); task->fp = NULL;
-                LOG_ERROR("TASK-%d: curl_init failed", task->id);
                 pthread_mutex_lock(&g_tasks_mutex);
                 task->status = TASK_ERROR;
                 pthread_mutex_unlock(&g_tasks_mutex);
@@ -835,8 +839,9 @@ static void *download_worker(void *arg) {
                 __atomic_store_n(&task->downloaded_bytes, task->total_bytes, __ATOMIC_RELAXED);
                 pthread_mutex_unlock(&g_tasks_mutex);
                 unlink(task->meta_path);
-                time_t total_elapsed = time(NULL) - task->start_time;
-                long long avg = total_elapsed > 0 ? (task->total_bytes / total_elapsed) / 1024 : 0;
+                time_t total_elapsed = (time(NULL) - task->start_time) - task->total_paused;
+                if (total_elapsed <= 0) total_elapsed = 1;
+                long long avg = (task->total_bytes / total_elapsed) / 1024;
                 char sz[32];
                 LOG_INFO("TASK-%d COMPLETE (single): size=%s elapsed=%llds avg=%lldKB/s",
                          task->id, fmt_size(task->total_bytes, sz, sizeof(sz)),
@@ -871,6 +876,7 @@ static void *download_worker(void *arg) {
                     LOG_INFO("TASK-%d: cancelled", task->id);
                     break;
                 }
+                if (task->pause_flag) break;   /* FIX: single mode pause */
                 continue;
             }
             if (res == CURLE_OPERATION_TIMEDOUT || res == CURLE_COULDNT_CONNECT ||
@@ -938,13 +944,12 @@ static int add_download_task(const char *url, const char *filename, int parallel
     }
     if (!t) {
         if (g_task_count >= MAX_TASKS) {
-            LOG_ERROR("ADD: task limit reached (%d)", g_task_count);
+            LOG_ERROR("ADD: task limit reached");
             pthread_mutex_unlock(&g_tasks_mutex);
             return -1;
         }
         t = &g_tasks[g_task_count++];
     }
-
     memset(t, 0, sizeof(*t));
     t->id = g_next_id++;
     snprintf(t->url, sizeof(t->url), "%s", url);
@@ -980,7 +985,7 @@ static int add_download_task(const char *url, const char *filename, int parallel
     int pret = pthread_create(&t->thread, &attr, download_worker, t);
     pthread_attr_destroy(&attr);
     if (pret != 0) {
-        LOG_ERROR("ADD: pthread_create failed: %d", pret);
+        LOG_ERROR("ADD: pthread_create failed %d", pret);
         pthread_mutex_lock(&g_tasks_mutex);
         t->status = TASK_ERROR; t->thread_running = 0;
         pthread_mutex_unlock(&g_tasks_mutex);
@@ -1002,6 +1007,10 @@ static void handle_action(int id, const char *cmd) {
         if (t->status == TASK_DOWNLOADING) t->pause_flag = 1;
     } else if (strcmp(cmd, "resume") == 0) {
         if (t->status == TASK_PAUSED || t->status == TASK_ERROR) {
+            if (t->pause_start) {
+                t->total_paused += (long long)(time(NULL) - t->pause_start);
+                t->pause_start = 0;
+            }
             t->pause_flag = 0; t->cancel_flag = 0;
             if (!t->thread_running) {
                 t->status = TASK_DOWNLOADING; t->thread_running = 1;
@@ -1012,7 +1021,7 @@ static void handle_action(int id, const char *cmd) {
                 int pret = pthread_create(&t->thread, &attr, download_worker, t);
                 pthread_attr_destroy(&attr);
                 if (pret != 0) {
-                    LOG_ERROR("RESUME: TASK-%d pthread_create failed: %d", id, pret);
+                    LOG_ERROR("RESUME: TASK-%d pthread_create failed %d", id, pret);
                     t->status = TASK_ERROR; t->thread_running = 0;
                 }
             } else t->status = TASK_DOWNLOADING;
@@ -1064,7 +1073,7 @@ static void build_status_json(char *buf, size_t bufsize) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Web UI - WITH LIVE LOG VIEWER                                       */
+/* Web UI with Export                                                  */
 /* ------------------------------------------------------------------ */
 static const char WEB_UI[] =
 "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>"
@@ -1115,10 +1124,12 @@ static const char WEB_UI[] =
 ".btn.resume{background:var(--ok)}"
 ".btn.cancel{background:#3d1f1f;color:var(--err)}"
 ".empty{color:var(--muted);text-align:center;padding:32px 0}"
-".log-filters{display:flex;gap:6px;margin-bottom:10px;flex-wrap:wrap}"
+".log-toolbar{display:flex;justify-content:space-between;margin-bottom:10px;"
+"gap:8px;align-items:center}"
+".log-filters{display:flex;gap:6px;flex-wrap:wrap}"
 ".log-filter{padding:6px 12px;font-size:12px;border-radius:6px;cursor:pointer;"
 "border:1px solid #30363d;background:var(--card);color:var(--muted);"
-"font-weight:600;font-family:inherit}"
+"font-weight:600;font-family:inherit;width:auto}"
 ".log-filter.active.log-filter-info{background:#3fb95030;color:#3fb950;"
 "border-color:#3fb950}"
 ".log-filter.active.log-filter-warn{background:#d2992230;color:#d29922;"
@@ -1127,6 +1138,19 @@ static const char WEB_UI[] =
 "border-color:#f85149}"
 ".log-filter.active.log-filter-debug{background:#8b949e30;color:#8b949e;"
 "border-color:#8b949e}"
+".export-menu{position:relative}"
+".export-btn{padding:6px 12px;font-size:12px;border-radius:6px;cursor:pointer;"
+"border:1px solid #30363d;background:var(--card);color:var(--fg);"
+"font-weight:600;font-family:inherit;width:auto}"
+".export-btn:active{opacity:.75}"
+".export-dropdown{position:absolute;top:100%;right:0;margin-top:4px;"
+"background:var(--card);border:1px solid #30363d;border-radius:8px;"
+"min-width:180px;z-index:100;box-shadow:0 4px 12px rgba(0,0,0,0.5)}"
+".export-dropdown button{display:block;width:100%;padding:8px 14px;"
+"background:none;border:none;text-align:left;color:var(--fg);cursor:pointer;"
+"font-size:13px;font-family:inherit;border-radius:0}"
+".export-dropdown button:active{background:#21262d}"
+".export-dropdown hr{border:none;border-top:1px solid #21262d;margin:4px 0}"
 "#log-content{background:#050709;border:1px solid #21262d;border-radius:8px;"
 "padding:10px;height:65vh;overflow-y:auto;font-family:ui-monospace,"
 "'SF Mono',Menlo,Consolas,monospace;font-size:11px;line-height:1.5}"
@@ -1155,12 +1179,12 @@ static const char WEB_UI[] =
 "<option value='1'>Single connection</option>"
 "<option value='2'>2 parallel</option>"
 "<option value='4' selected>4 parallel (recommended)</option>"
-"<option value='8'>8 parallel</option>"
 "</select>"
 "<button onclick='addDownload()'>Add Download</button></div>"
 "<div id='tasks'><p class='empty'>No downloads yet.</p></div>"
 "</div>"
 "<div id='log-view' style='display:none'>"
+"<div class='log-toolbar'>"
 "<div class='log-filters'>"
 "<button id='filter-info' class='log-filter log-filter-info active'"
 " onclick='toggleFilter(\"INFO\")'>INFO</button>"
@@ -1171,6 +1195,20 @@ static const char WEB_UI[] =
 "<button id='filter-debug' class='log-filter log-filter-debug'"
 " onclick='toggleFilter(\"DEBUG\")'>DEBUG</button>"
 "</div>"
+"<div class='export-menu'>"
+"<button class='export-btn' onclick='toggleExportMenu()'>Export</button>"
+"<div id='export-dropdown' class='export-dropdown' style='display:none'>"
+"<button onclick='exportLog(&quot;ERROR&quot;)'>Errors only</button>"
+"<button onclick='exportLog(&quot;WARN&quot;)'>Warnings only</button>"
+"<button onclick='exportLog(&quot;INFO&quot;)'>Info only</button>"
+"<button onclick='exportLog(&quot;DEBUG&quot;)'>Debug only</button>"
+"<hr>"
+"<button onclick='exportLog(&quot;ERROR,WARN&quot;)'>Errors + Warnings</button>"
+"<button onclick='exportLog(&quot;CURRENT&quot;)'>Current filter</button>"
+"<button onclick='exportLog(&quot;ALL&quot;)'>All logs</button>"
+"</div>"
+"</div>"
+"</div>"
 "<div id='log-content'><div class='log-empty'>Loading...</div></div>"
 "</div>"
 "<script>"
@@ -1179,6 +1217,7 @@ static const char WEB_UI[] =
 "let logLastText='';"
 "let logFirstFetch=true;"
 "let logPollTimer=null;"
+"let exportMenuOpen=false;"
 "function switchTab(tab){"
 "currentTab=tab;"
 "document.getElementById('downloads-view').style.display="
@@ -1235,8 +1274,68 @@ static const char WEB_UI[] =
 "logFilters[level]=!logFilters[level];"
 "const id='filter-'+level.toLowerCase();"
 "document.getElementById(id).classList.toggle('active',logFilters[level]);"
-"fetchLog()"
+"if(logLastText)renderLog(logLastText)"
 "}"
+"function toggleExportMenu(){"
+"exportMenuOpen=!exportMenuOpen;"
+"const dd=document.getElementById('export-dropdown');"
+"if(dd)dd.style.display=exportMenuOpen?'block':'none'"
+"}"
+"function exportLog(mode){"
+"if(!logLastText){toggleExportMenu();return}"
+"const lines=logLastText.split('\\n').filter(l=>l.trim());"
+"let filtered=lines;"
+"if(mode==='ALL'){"
+"/* keep all */"
+"}else if(mode==='CURRENT'){"
+"filtered=lines.filter(line=>{"
+"let level='INFO';"
+"if(line.includes('] ERR '))level='ERROR';"
+"else if(line.includes('] WRN '))level='WARN';"
+"else if(line.includes('] DBG '))level='DEBUG';"
+"return logFilters[level]"
+"})"
+"}else if(mode.includes(',')){"
+"const levels=mode.split(',');"
+"filtered=lines.filter(line=>{"
+"let level='INFO';"
+"if(line.includes('] ERR '))level='ERROR';"
+"else if(line.includes('] WRN '))level='WARN';"
+"else if(line.includes('] DBG '))level='DEBUG';"
+"return levels.includes(level)"
+"})"
+"}else{"
+"filtered=lines.filter(line=>{"
+"let level='INFO';"
+"if(line.includes('] ERR '))level='ERROR';"
+"else if(line.includes('] WRN '))level='WARN';"
+"else if(line.includes('] DBG '))level='DEBUG';"
+"return level===mode"
+"})"
+"}"
+"if(!filtered.length){toggleExportMenu();return}"
+"try{"
+"const content=filtered.join('\\n');"
+"const blob=new Blob([content],{type:'text/plain'});"
+"const url=URL.createObjectURL(blob);"
+"const a=document.createElement('a');"
+"a.href=url;"
+"const ts=new Date().toISOString().slice(0,19).replace(/[:T]/g,'-');"
+"a.download='dlm-'+mode.replace(/,/g,'_').toLowerCase()+'-'+ts+'.log';"
+"document.body.appendChild(a);"
+"a.click();"
+"document.body.removeChild(a);"
+"setTimeout(function(){URL.revokeObjectURL(url)},1000)"
+"}catch(e){alert('Export failed: '+e)}"
+"toggleExportMenu()"
+"}"
+"document.addEventListener('click',function(e){"
+"if(!e.target.closest('.export-menu')){"
+"exportMenuOpen=false;"
+"const dd=document.getElementById('export-dropdown');"
+"if(dd)dd.style.display='none'"
+"}"
+"});"
 "function addDownload(){"
 "const url=document.getElementById('url').value.trim();"
 "const fn=document.getElementById('filename').value.trim();"
@@ -1358,9 +1457,6 @@ static void handle_action_req(int fd, const char *params) {
     send_response(fd, 200, "application/json", "{\"ok\":true}");
 }
 
-/* ------------------------------------------------------------------ */
-/* NEW: Log tail endpoint                                              */
-/* ------------------------------------------------------------------ */
 static void handle_log_tail(int fd, const char *params) {
     char n_s[16] = {0};
     int lines = 200;
@@ -1369,13 +1465,11 @@ static void handle_log_tail(int fd, const char *params) {
         if (lines < 10) lines = 10;
         if (lines > 2000) lines = 2000;
     }
-
     FILE *lf = fopen(LOG_FILE, "r");
     if (!lf) {
         send_response(fd, 200, "text/plain; charset=utf-8", "(no log yet)");
         return;
     }
-
     fseek(lf, 0, SEEK_END);
     long fsize = ftell(lf);
     long read_size = (long)lines * 200;
@@ -1383,7 +1477,6 @@ static void handle_log_tail(int fd, const char *params) {
     if (read_size > 500000) read_size = 500000;
     long start = fsize - read_size;
     if (start < 0) start = 0;
-
     fseek(lf, start, SEEK_SET);
     char *lbuf = malloc(read_size + 1);
     if (!lbuf) {
@@ -1394,12 +1487,10 @@ static void handle_log_tail(int fd, const char *params) {
     size_t ln = fread(lbuf, 1, read_size, lf);
     lbuf[ln] = '\0';
     fclose(lf);
-
     if (start > 0) {
         char *nl = strchr(lbuf, '\n');
         if (nl && nl[1]) memmove(lbuf, nl + 1, strlen(nl + 1) + 1);
     }
-
     int line_count = 0;
     for (char *p = lbuf; *p; p++) if (*p == '\n') line_count++;
     char *send_ptr = lbuf;
