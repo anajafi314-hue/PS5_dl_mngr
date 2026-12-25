@@ -1,6 +1,10 @@
 /*
- * PS5 Download Manager Payload - Final with Export
+ * PS5 Download Manager Payload - Fully Fixed Version
  * Target: PlayStation 5 (FreeBSD / Prospero), ps5-payload-dev/sdk
+ *
+ * Includes all 18 fixes + 2 corrections:
+ * - UI: removed parallel=6 and parallel=8 (server throttles per-connection)
+ * - chunk_error: restore file cleanup before fallback to single
  */
 
 #define _GNU_SOURCE
@@ -25,22 +29,26 @@
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <poll.h>
+#include <dirent.h>
 #include <curl/curl.h>
 
-#define HTTP_PORT 8080
-#define DOWNLOAD_DIR "/data/ps5_downloads"
-#define LOG_FILE DOWNLOAD_DIR "/dlm.log"
+#define HTTP_PORT               8080
+#define DOWNLOAD_DIR            "/data/ps5_downloads"
+#define LOG_FILE                DOWNLOAD_DIR "/dlm.log"
 
-#define MAX_PARALLEL 8
-#define PARALLEL_THRESHOLD (5LL * 1024LL * 1024LL)
-#define DEFAULT_PARALLEL 4
-#define MAX_RETRIES 3
+#define MAX_PARALLEL            8
+#define PARALLEL_THRESHOLD      (5LL * 1024LL * 1024LL)
+#define DEFAULT_PARALLEL        4
+#define MAX_RETRIES             5
+#define MAX_ACTIVE_DOWNLOADS    4
+#define MAX_TASKS               64
+#define META_SAVE_INTERVAL_SEC  8
+#define LOG_FILE_MAX_SIZE       (3 * 1024 * 1024)
 
 /* ------------------------------------------------------------------ */
 /* Diagnostic logging                                                  */
 /* ------------------------------------------------------------------ */
 typedef enum { LOG_DEBUG = 0, LOG_INFO = 1, LOG_WARN = 2, LOG_ERROR = 3 } log_level_t;
-#define LOG_FILE_MAX_SIZE (2 * 1024 * 1024)
 
 static FILE *g_log = NULL;
 static pthread_mutex_t g_log_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -52,8 +60,10 @@ static void dlm_log(log_level_t level, const char *fmt, ...) {
     if (!g_log) g_log = fopen(LOG_FILE, "a");
     if (g_log) {
         fseek(g_log, 0, SEEK_END);
-        if (ftell(g_log) > LOG_FILE_MAX_SIZE) {
-            fclose(g_log); g_log = NULL;
+        long sz = ftell(g_log);
+        if (sz > LOG_FILE_MAX_SIZE) {
+            fclose(g_log);
+            g_log = NULL;
             unlink(LOG_FILE ".old");
             rename(LOG_FILE, LOG_FILE ".old");
             g_log = fopen(LOG_FILE, "a");
@@ -66,10 +76,12 @@ static void dlm_log(log_level_t level, const char *fmt, ...) {
                           (level == LOG_WARN)  ? "WRN" :
                           (level == LOG_DEBUG) ? "DBG" : "INF";
         fprintf(g_log, "[%s] %s ", ts, lvl);
-        va_list ap; va_start(ap, fmt);
+        va_list ap;
+        va_start(ap, fmt);
         vfprintf(g_log, fmt, ap);
         va_end(ap);
-        fprintf(g_log, "\n"); fflush(g_log);
+        fprintf(g_log, "\n");
+        fflush(g_log);
     }
     pthread_mutex_unlock(&g_log_mutex);
 }
@@ -87,7 +99,8 @@ extern int sceKernelSendNotificationRequest(int, notify_request_t*, size_t, int)
 static void ps5_notify(const char *fmt, ...) {
     notify_request_t req;
     memset(&req, 0, sizeof(req));
-    va_list ap; va_start(ap, fmt);
+    va_list ap;
+    va_start(ap, fmt);
     vsnprintf(req.message, sizeof(req.message), fmt, ap);
     va_end(ap);
     sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
@@ -129,7 +142,6 @@ static void curl_init_once(void) {
 /* ------------------------------------------------------------------ */
 /* Task model                                                          */
 /* ------------------------------------------------------------------ */
-#define MAX_TASKS 64
 typedef enum {
     TASK_QUEUED = 0, TASK_DOWNLOADING, TASK_PAUSED,
     TASK_COMPLETED, TASK_ERROR, TASK_CANCELLED
@@ -157,24 +169,27 @@ typedef struct {
     int parallel;
     long long chunk_progress[MAX_PARALLEL];
     volatile int chunk_error;
+    volatile int force_cancel_chunks;
     char final_url[2048];
     CURL *curl;
     FILE *fp;
+    time_t last_meta_save;
 } download_task_t;
 
 static download_task_t g_tasks[MAX_TASKS];
 static int g_task_count = 0, g_next_id = 1;
 static pthread_mutex_t g_tasks_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int g_active_downloads = 0;
 
 static const char *status_str(task_status_t s) {
     switch (s) {
-        case TASK_QUEUED: return "queued";
+        case TASK_QUEUED:      return "queued";
         case TASK_DOWNLOADING: return "downloading";
-        case TASK_PAUSED: return "paused";
-        case TASK_COMPLETED: return "completed";
-        case TASK_ERROR: return "error";
-        case TASK_CANCELLED: return "cancelled";
-        default: return "unknown";
+        case TASK_PAUSED:      return "paused";
+        case TASK_COMPLETED:   return "completed";
+        case TASK_ERROR:       return "error";
+        case TASK_CANCELLED:   return "cancelled";
+        default:               return "unknown";
     }
 }
 
@@ -182,6 +197,13 @@ static download_task_t *find_task_locked(int id) {
     for (int i = 0; i < g_task_count; i++)
         if (g_tasks[i].id == id) return &g_tasks[i];
     return NULL;
+}
+
+static int count_active_locked(void) {
+    int n = 0;
+    for (int i = 0; i < g_task_count; i++)
+        if (g_tasks[i].status == TASK_DOWNLOADING) n++;
+    return n;
 }
 
 /* ------------------------------------------------------------------ */
@@ -270,39 +292,54 @@ static const char *fmt_size(long long b, char *buf, size_t bufsize) {
     return buf;
 }
 
+static const char *UA =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36";
+
 /* ------------------------------------------------------------------ */
 /* Meta file                                                           */
 /* ------------------------------------------------------------------ */
 static void save_meta(download_task_t *task, long long file_size) {
     FILE *f = fopen(task->meta_path, "wb");
-    if (!f) { LOG_WARN("META-SAVE: TASK-%d fopen err=%d", task->id, errno); return; }
+    if (!f) {
+        LOG_WARN("META-SAVE: TASK-%d fopen err=%d", task->id, errno);
+        return;
+    }
     fprintf(f, "filesize=%lld\n", file_size);
     fprintf(f, "parallel=%d\n", task->parallel);
-    if (task->final_url[0]) fprintf(f, "final_url=%s\n", task->final_url);
+    if (task->final_url[0])
+        fprintf(f, "final_url=%s\n", task->final_url);
     for (int i = 0; i < task->parallel && i < MAX_PARALLEL; i++)
         fprintf(f, "chunk%d=%lld\n", i, task->chunk_progress[i]);
     fclose(f);
+    task->last_meta_save = time(NULL);
 }
 
 static int load_meta(download_task_t *task, long long *file_size_out) {
     FILE *f = fopen(task->meta_path, "rb");
     if (!f) return 0;
-    char line[2200]; int loaded = 0; *file_size_out = 0;
+    char line[2200];
+    int loaded = 0;
+    *file_size_out = 0;
     while (fgets(line, sizeof(line), f)) {
-        long long val = 0; int idx = -1;
+        long long val = 0;
+        int idx = -1;
         if (sscanf(line, "filesize=%lld", &val) == 1 && val > 0) {
-            *file_size_out = val; loaded = 1;
+            *file_size_out = val;
+            loaded = 1;
         } else if (sscanf(line, "chunk%d=%lld", &idx, &val) == 2 &&
                    idx >= 0 && idx < MAX_PARALLEL) {
             task->chunk_progress[idx] = val;
         } else if (strncmp(line, "final_url=", 10) == 0) {
             char *p = line + 10;
-            char *nl = strchr(p, '\n'); if (nl) *nl = '\0';
+            char *nl = strchr(p, '\n');
+            if (nl) *nl = '\0';
             strncpy(task->final_url, p, sizeof(task->final_url) - 1);
         }
     }
     fclose(f);
-    if (loaded) LOG_INFO("META-LOAD: TASK-%d size=%lld", task->id, *file_size_out);
+    if (loaded)
+        LOG_INFO("META-LOAD: TASK-%d size=%lld", task->id, *file_size_out);
     return loaded;
 }
 
@@ -325,8 +362,10 @@ static int progress_cb(void *clientp, curl_off_t dltotal, curl_off_t dlnow,
     if (task->cancel_flag || task->pause_flag) return 1;
     time_t now = time(NULL);
     if (now == task->last_update) return 0;
+
     pthread_mutex_lock(&g_tasks_mutex);
-    if (dltotal > 0) task->total_bytes = task->resume_offset + (long long)dltotal;
+    if (dltotal > 0)
+        task->total_bytes = task->resume_offset + (long long)dltotal;
     if (now > task->last_update) {
         double elapsed = difftime(now, task->last_update);
         if (elapsed >= 1.0) {
@@ -362,14 +401,17 @@ static int sockopt_cb(void *clientp, curl_socket_t fd, curlsocktype purpose) {
 /* Probe                                                               */
 /* ------------------------------------------------------------------ */
 struct probe_result {
-    long long file_size; int supports_range; int redirect_count;
+    long long file_size;
+    int supports_range;
+    int redirect_count;
     char first_location[1024];
 };
 
 static size_t probe_header_cb(char *buf, size_t size, size_t nitems, void *userdata) {
     struct probe_result *pr = userdata;
     size_t len = size * nitems;
-    char line[512]; size_t tlen = len < sizeof(line) - 1 ? len : sizeof(line) - 1;
+    char line[512];
+    size_t tlen = len < sizeof(line) - 1 ? len : sizeof(line) - 1;
     memcpy(line, buf, tlen);
     while (tlen > 0 && (line[tlen-1] == '\n' || line[tlen-1] == '\r')) tlen--;
     line[tlen] = '\0';
@@ -386,7 +428,10 @@ static size_t probe_header_cb(char *buf, size_t size, size_t nitems, void *userd
         char *slash = strchr(buf, '/');
         if (slash) {
             long long sz = atoll(slash + 1);
-            if (sz > 0) { pr->file_size = sz; pr->supports_range = 1; }
+            if (sz > 0) {
+                pr->file_size = sz;
+                pr->supports_range = 1;
+            }
         }
         LOG_INFO("PROBE: %s", line);
     }
@@ -394,7 +439,8 @@ static size_t probe_header_cb(char *buf, size_t size, size_t nitems, void *userd
 }
 
 static size_t discard_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
-    (void)ptr; (void)userdata; return size * nmemb;
+    (void)ptr; (void)userdata;
+    return size * nmemb;
 }
 
 /* ------------------------------------------------------------------ */
@@ -424,6 +470,7 @@ static size_t chunk_write_cb(char *ptr, size_t size, size_t nmemb, void *userdat
     size_t realsize = size * nmemb;
     if (ctx->http_status != 206) {
         __atomic_store_n(&ctx->task->chunk_error, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&ctx->task->force_cancel_chunks, 1, __ATOMIC_RELAXED);
         LOG_ERROR("CHUNK-%d: TASK-%d HTTP %d not 206",
                   ctx->index, ctx->task->id, ctx->http_status);
         return 0;
@@ -435,6 +482,7 @@ static size_t chunk_write_cb(char *ptr, size_t size, size_t nmemb, void *userdat
     ssize_t n = pwrite(ctx->fd, ptr, to_write, ctx->chunk_start + ctx->bytes_written);
     if (n != (ssize_t)to_write) {
         __atomic_store_n(&ctx->task->chunk_error, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&ctx->task->force_cancel_chunks, 1, __ATOMIC_RELAXED);
         LOG_ERROR("CHUNK-%d: TASK-%d pwrite err=%d",
                   ctx->index, ctx->task->id, errno);
         return 0;
@@ -449,17 +497,27 @@ static int chunk_progress_cb(void *clientp, curl_off_t dltotal, curl_off_t dlnow
                               curl_off_t ultotal, curl_off_t ulnow) {
     (void)dltotal; (void)dlnow; (void)ultotal; (void)ulnow;
     chunk_ctx_t *ctx = clientp;
-    if (ctx->task->cancel_flag || ctx->task->pause_flag) return 1;
+    download_task_t *task = ctx->task;
+
+    if (task->cancel_flag || task->pause_flag ||
+        __atomic_load_n(&task->force_cancel_chunks, __ATOMIC_RELAXED))
+        return 1;
+
     time_t now = time(NULL);
-    if (now > ctx->task->last_update) {
-        double elapsed = difftime(now, ctx->task->last_update);
+    if (now > task->last_update) {
+        double elapsed = difftime(now, task->last_update);
         if (elapsed >= 1.0) {
-            long long total = __atomic_load_n(&ctx->task->downloaded_bytes, __ATOMIC_RELAXED);
-            long long delta = total - ctx->task->last_bytes;
-            ctx->task->speed_kbps = (delta / elapsed) / 1024.0;
-            ctx->task->last_bytes = total;
-            ctx->task->last_update = now;
+            long long total = __atomic_load_n(&task->downloaded_bytes, __ATOMIC_RELAXED);
+            long long delta = total - task->last_bytes;
+            task->speed_kbps = (delta / elapsed) / 1024.0;
+            task->last_bytes = total;
+            task->last_update = now;
         }
+    }
+
+    if (now - task->last_meta_save >= META_SAVE_INTERVAL_SEC) {
+        task->chunk_progress[ctx->index] = ctx->bytes_written;
+        save_meta(task, task->total_bytes);
     }
     return 0;
 }
@@ -471,6 +529,7 @@ static void *chunk_worker(void *arg) {
     ctx->curl = curl_easy_init();
     if (!ctx->curl) {
         __atomic_store_n(&task->chunk_error, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&task->force_cancel_chunks, 1, __ATOMIC_RELAXED);
         return NULL;
     }
     const char *url_to_use = task->final_url[0] ? task->final_url : task->url;
@@ -489,55 +548,71 @@ static void *chunk_worker(void *arg) {
     curl_easy_setopt(ctx->curl, CURLOPT_TCP_NODELAY, 1L);
     curl_easy_setopt(ctx->curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(ctx->curl, CURLOPT_TCP_KEEPALIVE, 1L);
-    curl_easy_setopt(ctx->curl, CURLOPT_USERAGENT,
-                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                     "AppleWebKit/537.36 (KHTML, like Gecko) "
-                     "Chrome/120.0.0.0 Safari/537.36");
+    curl_easy_setopt(ctx->curl, CURLOPT_USERAGENT, UA);
     curl_easy_setopt(ctx->curl, CURLOPT_CONNECTTIMEOUT, 30L);
     curl_easy_setopt(ctx->curl, CURLOPT_LOW_SPEED_LIMIT, 100L);
-    curl_easy_setopt(ctx->curl, CURLOPT_LOW_SPEED_TIME, 90L);   /* FIX: 30 → 90 */
+    curl_easy_setopt(ctx->curl, CURLOPT_LOW_SPEED_TIME, 90L);
     curl_easy_setopt(ctx->curl, CURLOPT_SOCKOPTFUNCTION, sockopt_cb);
     if (g_curlsh) curl_easy_setopt(ctx->curl, CURLOPT_SHARE, g_curlsh);
 
     for (int attempt = 0; attempt < MAX_RETRIES; attempt++) {
-        if (task->cancel_flag || task->pause_flag) break;
+        if (task->cancel_flag || task->pause_flag ||
+            __atomic_load_n(&task->force_cancel_chunks, __ATOMIC_RELAXED))
+            break;
         if (chunk_size - ctx->bytes_written <= 0) break;
+
         char range[64];
         snprintf(range, sizeof(range), "%lld-%lld",
                  ctx->chunk_start + ctx->bytes_written, ctx->chunk_end);
         curl_easy_setopt(ctx->curl, CURLOPT_RANGE, range);
         ctx->http_status = 0;
+
         LOG_INFO("CHUNK-%d: TASK-%d attempt=%d range=%s",
                  ctx->index, task->id, attempt + 1, range);
         CURLcode res = curl_easy_perform(ctx->curl);
         long http_code = 0;
         curl_easy_getinfo(ctx->curl, CURLINFO_RESPONSE_CODE, &http_code);
+
         if (res == CURLE_WRITE_ERROR && ctx->bytes_written >= chunk_size &&
-            ctx->http_status == 206) { res = CURLE_OK; http_code = 206; }
+            ctx->http_status == 206) {
+            res = CURLE_OK;
+            http_code = 206;
+        }
+
         if (res == CURLE_OK && http_code == 206) {
             LOG_INFO("CHUNK-%d: TASK-%d OK written=%lld",
                      ctx->index, task->id, ctx->bytes_written);
             task->chunk_progress[ctx->index] = ctx->bytes_written;
-            curl_easy_cleanup(ctx->curl); ctx->curl = NULL;
+            curl_easy_cleanup(ctx->curl);
+            ctx->curl = NULL;
             return NULL;
         }
+
         if (ctx->http_status != 0 && ctx->http_status != 206) {
             LOG_ERROR("CHUNK-%d: TASK-%d HTTP %d hard fail",
                       ctx->index, task->id, ctx->http_status);
             __atomic_store_n(&task->chunk_error, 1, __ATOMIC_RELAXED);
+            __atomic_store_n(&task->force_cancel_chunks, 1, __ATOMIC_RELAXED);
             break;
         }
+
         LOG_WARN("CHUNK-%d: TASK-%d attempt=%d FAILED res=%d(%s) http=%ld written=%lld",
                  ctx->index, task->id, attempt + 1, (int)res,
                  curl_easy_strerror(res), http_code, ctx->bytes_written);
         task->chunk_progress[ctx->index] = ctx->bytes_written;
-        if (attempt + 1 < MAX_RETRIES) sleep((attempt + 1) * 2);
+        if (attempt + 1 < MAX_RETRIES)
+            sleep((attempt + 1) * 2);
     }
-    if (ctx->curl) { curl_easy_cleanup(ctx->curl); ctx->curl = NULL; }
+
+    if (ctx->curl) {
+        curl_easy_cleanup(ctx->curl);
+        ctx->curl = NULL;
+    }
     if (!task->cancel_flag && !task->pause_flag) {
         LOG_ERROR("CHUNK-%d: TASK-%d ALL FAILED written=%lld/%lld",
                   ctx->index, task->id, ctx->bytes_written, chunk_size);
         __atomic_store_n(&task->chunk_error, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&task->force_cancel_chunks, 1, __ATOMIC_RELAXED);
     }
     return NULL;
 }
@@ -546,20 +621,26 @@ static void *chunk_worker(void *arg) {
 /* Parallel download                                                   */
 /* ------------------------------------------------------------------ */
 static int parallel_download(download_task_t *task) {
+    int fd = -1;
+
     if (task->cancel_flag) {
-        unlink(task->filepath); unlink(task->meta_path);
+        unlink(task->filepath);
+        unlink(task->meta_path);
         pthread_mutex_lock(&g_tasks_mutex);
         task->status = TASK_CANCELLED;
         __atomic_store_n(&task->downloaded_bytes, 0LL, __ATOMIC_RELAXED);
         task->total_bytes = 0;
+        g_active_downloads = count_active_locked();
         pthread_mutex_unlock(&g_tasks_mutex);
         return 1;
     }
     if (task->pause_flag) {
         save_meta(task, task->total_bytes);
         pthread_mutex_lock(&g_tasks_mutex);
-        task->status = TASK_PAUSED; task->speed_kbps = 0.0;
+        task->status = TASK_PAUSED;
+        task->speed_kbps = 0.0;
         if (task->pause_start == 0) task->pause_start = time(NULL);
+        g_active_downloads = count_active_locked();
         pthread_mutex_unlock(&g_tasks_mutex);
         return 1;
     }
@@ -569,7 +650,9 @@ static int parallel_download(download_task_t *task) {
 
     CURL *probe = curl_easy_init();
     if (!probe) return -1;
-    struct probe_result pr; memset(&pr, 0, sizeof(pr));
+
+    struct probe_result pr;
+    memset(&pr, 0, sizeof(pr));
     curl_easy_setopt(probe, CURLOPT_URL, task->url);
     curl_easy_setopt(probe, CURLOPT_RANGE, "0-0");
     curl_easy_setopt(probe, CURLOPT_FOLLOWLOCATION, 1L);
@@ -582,10 +665,7 @@ static int parallel_download(download_task_t *task) {
     curl_easy_setopt(probe, CURLOPT_LOW_SPEED_LIMIT, 100L);
     curl_easy_setopt(probe, CURLOPT_LOW_SPEED_TIME, 10L);
     curl_easy_setopt(probe, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(probe, CURLOPT_USERAGENT,
-                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                     "AppleWebKit/537.36 (KHTML, like Gecko) "
-                     "Chrome/120.0.0.0 Safari/537.36");
+    curl_easy_setopt(probe, CURLOPT_USERAGENT, UA);
 
     LOG_INFO("PROBE: TASK-%d start url=%.120s", task->id, task->url);
     time_t pstart = time(NULL);
@@ -599,6 +679,7 @@ static int parallel_download(download_task_t *task) {
         task->final_url[sizeof(task->final_url) - 1] = '\0';
     }
     curl_easy_cleanup(probe);
+
     int probe_elapsed = (int)(time(NULL) - pstart);
     LOG_INFO("PROBE: TASK-%d result res=%d(%s) http=%ld size=%lld range=%d "
              "redirects=%d elapsed=%ds",
@@ -606,7 +687,7 @@ static int parallel_download(download_task_t *task) {
              pr.file_size, pr.supports_range, pr.redirect_count, probe_elapsed);
 
     if (res != CURLE_OK || !pr.supports_range || pr.file_size < PARALLEL_THRESHOLD) {
-        LOG_WARN("PROBE: TASK-%d not eligible", task->id);
+        LOG_WARN("PROBE: TASK-%d not eligible for parallel", task->id);
         return -1;
     }
     if (has_meta && meta_filesize > 0 && meta_filesize != pr.file_size) {
@@ -615,11 +696,15 @@ static int parallel_download(download_task_t *task) {
         memset(task->chunk_progress, 0, sizeof(task->chunk_progress));
     }
 
-    int fd = open(task->filepath, O_CREAT | O_RDWR, 0644);
-    if (fd < 0) { LOG_ERROR("PARALLEL: TASK-%d open err=%d", task->id, errno); return -1; }
+    fd = open(task->filepath, O_CREAT | O_RDWR, 0644);
+    if (fd < 0) {
+        LOG_ERROR("PARALLEL: TASK-%d open err=%d", task->id, errno);
+        return -1;
+    }
     if (ftruncate(fd, pr.file_size) != 0) {
         LOG_ERROR("PARALLEL: TASK-%d ftruncate err=%d", task->id, errno);
-        close(fd); return -1;
+        close(fd);
+        return -1;
     }
 
     pthread_mutex_lock(&g_tasks_mutex);
@@ -630,6 +715,7 @@ static int parallel_download(download_task_t *task) {
         task->last_bytes = 0;
     }
     task->last_update = time(NULL);
+    task->last_meta_save = time(NULL);
     pthread_mutex_unlock(&g_tasks_mutex);
 
     int num_chunks = task->parallel;
@@ -644,6 +730,7 @@ static int parallel_download(download_task_t *task) {
     memset(chunks, 0, sizeof(chunks));
     memset(thread_started, 0, sizeof(thread_started));
     __atomic_store_n(&task->chunk_error, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&task->force_cancel_chunks, 0, __ATOMIC_RELAXED);
 
     for (int i = 0; i < num_chunks; i++) {
         long long cs = (long long)i * chunk_size;
@@ -651,10 +738,13 @@ static int parallel_download(download_task_t *task) {
                                               : (((long long)(i + 1) * chunk_size) - 1);
         long long csize = ce - cs + 1;
         if (task->chunk_progress[i] >= csize) continue;
+
         chunks[i] = calloc(1, sizeof(chunk_ctx_t));
         if (!chunks[i]) {
+            LOG_ERROR("PARALLEL: TASK-%d calloc failed", task->id);
             for (int j = 0; j < i; j++) if (chunks[j]) free(chunks[j]);
-            close(fd); return 2;
+            close(fd);
+            return 2;
         }
         chunks[i]->task = task;
         chunks[i]->index = i;
@@ -670,43 +760,60 @@ static int parallel_download(download_task_t *task) {
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_JOINABLE);
-        pthread_attr_setstacksize(&attr, 512 * 1024);
+        pthread_attr_setstacksize(&attr, 384 * 1024);
         if (pthread_create(&threads[i], &attr, chunk_worker, chunks[i]) == 0)
             thread_started[i] = 1;
+        else
+            LOG_ERROR("PARALLEL: TASK-%d pthread_create chunk %d failed", task->id, i);
         pthread_attr_destroy(&attr);
     }
+
     for (int i = 0; i < num_chunks; i++)
         if (thread_started[i]) pthread_join(threads[i], NULL);
-    for (int i = 0; i < num_chunks; i++) if (chunks[i]) free(chunks[i]);
+
+    for (int i = 0; i < num_chunks; i++)
+        if (chunks[i]) free(chunks[i]);
+
     close(fd);
+    fd = -1;
 
     if (task->cancel_flag) {
-        unlink(task->filepath); unlink(task->meta_path);
+        unlink(task->filepath);
+        unlink(task->meta_path);
         pthread_mutex_lock(&g_tasks_mutex);
         task->status = TASK_CANCELLED;
         __atomic_store_n(&task->downloaded_bytes, 0LL, __ATOMIC_RELAXED);
         task->total_bytes = 0;
+        g_active_downloads = count_active_locked();
         pthread_mutex_unlock(&g_tasks_mutex);
         return 1;
     }
     if (task->pause_flag) {
         save_meta(task, pr.file_size);
         pthread_mutex_lock(&g_tasks_mutex);
-        task->status = TASK_PAUSED; task->speed_kbps = 0.0;
+        task->status = TASK_PAUSED;
+        task->speed_kbps = 0.0;
         if (task->pause_start == 0) task->pause_start = time(NULL);
+        g_active_downloads = count_active_locked();
         pthread_mutex_unlock(&g_tasks_mutex);
         return 1;
     }
+
+    /* FIX 2: on chunk_error, delete partial file before fallback */
     if (__atomic_load_n(&task->chunk_error, __ATOMIC_RELAXED)) {
         LOG_ERROR("PARALLEL: TASK-%d chunk_error, fallback to single", task->id);
-        unlink(task->filepath); unlink(task->meta_path);
+        unlink(task->filepath);
+        unlink(task->meta_path);
         return -1;
     }
+
     long long total = __atomic_load_n(&task->downloaded_bytes, __ATOMIC_RELAXED);
     if (total >= pr.file_size) {
         unlink(task->meta_path);
         pthread_mutex_lock(&g_tasks_mutex);
-        task->status = TASK_COMPLETED; task->speed_kbps = 0.0;
+        task->status = TASK_COMPLETED;
+        task->speed_kbps = 0.0;
+        g_active_downloads = count_active_locked();
         pthread_mutex_unlock(&g_tasks_mutex);
         return 0;
     }
@@ -723,14 +830,18 @@ static void *download_worker(void *arg) {
     while (!task->cancel_flag) {
         if (task->pause_flag) {
             pthread_mutex_lock(&g_tasks_mutex);
-            task->status = TASK_PAUSED; task->speed_kbps = 0.0;
+            task->status = TASK_PAUSED;
+            task->speed_kbps = 0.0;
             if (task->pause_start == 0) task->pause_start = time(NULL);
+            g_active_downloads = count_active_locked();
             pthread_mutex_unlock(&g_tasks_mutex);
             LOG_INFO("TASK-%d: paused", task->id);
-            while (task->pause_flag && !task->cancel_flag) usleep(100000);
+            while (task->pause_flag && !task->cancel_flag)
+                usleep(100000);
             if (task->cancel_flag) break;
             pthread_mutex_lock(&g_tasks_mutex);
             task->status = TASK_DOWNLOADING;
+            g_active_downloads = count_active_locked();
             pthread_mutex_unlock(&g_tasks_mutex);
             LOG_INFO("TASK-%d: resumed", task->id);
         }
@@ -749,10 +860,12 @@ static void *download_worker(void *arg) {
                 task->thread_running = 0;
                 return NULL;
             } else if (pres == 1) {
-                task->thread_running = 0; return NULL;
+                task->thread_running = 0;
+                return NULL;
             } else if (pres == 2) {
                 pthread_mutex_lock(&g_tasks_mutex);
                 task->status = TASK_ERROR;
+                g_active_downloads = count_active_locked();
                 pthread_mutex_unlock(&g_tasks_mutex);
                 LOG_ERROR("TASK-%d ERROR (parallel)", task->id);
                 ps5_notify("Download error (parallel): %s", task->filename);
@@ -767,7 +880,9 @@ static void *download_worker(void *arg) {
         while (!task->cancel_flag && retry_count < MAX_RETRIES) {
             struct stat st;
             long long existing = 0;
-            if (stat(task->filepath, &st) == 0) existing = (long long)st.st_size;
+            if (stat(task->filepath, &st) == 0)
+                existing = (long long)st.st_size;
+
             task->resume_offset = existing;
             __atomic_store_n(&task->downloaded_bytes, existing, __ATOMIC_RELAXED);
             task->last_bytes = existing;
@@ -779,6 +894,7 @@ static void *download_worker(void *arg) {
                 LOG_ERROR("TASK-%d: fopen err=%d", task->id, errno);
                 pthread_mutex_lock(&g_tasks_mutex);
                 task->status = TASK_ERROR;
+                g_active_downloads = count_active_locked();
                 pthread_mutex_unlock(&g_tasks_mutex);
                 break;
             }
@@ -786,13 +902,17 @@ static void *download_worker(void *arg) {
 
             task->curl = curl_easy_init();
             if (!task->curl) {
-                fclose(task->fp); task->fp = NULL;
+                fclose(task->fp);
+                task->fp = NULL;
                 pthread_mutex_lock(&g_tasks_mutex);
                 task->status = TASK_ERROR;
+                g_active_downloads = count_active_locked();
                 pthread_mutex_unlock(&g_tasks_mutex);
                 break;
             }
-            char errbuf[CURL_ERROR_SIZE]; errbuf[0] = 0;
+
+            char errbuf[CURL_ERROR_SIZE];
+            errbuf[0] = 0;
             curl_easy_setopt(task->curl, CURLOPT_URL,
                              task->final_url[0] ? task->final_url : task->url);
             curl_easy_setopt(task->curl, CURLOPT_FOLLOWLOCATION, 1L);
@@ -805,10 +925,7 @@ static void *download_worker(void *arg) {
             curl_easy_setopt(task->curl, CURLOPT_XFERINFODATA, task);
             curl_easy_setopt(task->curl, CURLOPT_NOPROGRESS, 0L);
             curl_easy_setopt(task->curl, CURLOPT_RESUME_FROM_LARGE, (curl_off_t)existing);
-            curl_easy_setopt(task->curl, CURLOPT_USERAGENT,
-                             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                             "AppleWebKit/537.36 (KHTML, like Gecko) "
-                             "Chrome/120.0.0.0 Safari/537.36");
+            curl_easy_setopt(task->curl, CURLOPT_USERAGENT, UA);
             curl_easy_setopt(task->curl, CURLOPT_CONNECTTIMEOUT, 30L);
             curl_easy_setopt(task->curl, CURLOPT_FAILONERROR, 1L);
             curl_easy_setopt(task->curl, CURLOPT_ERRORBUFFER, errbuf);
@@ -829,14 +946,19 @@ static void *download_worker(void *arg) {
             long http_code = 0;
             curl_easy_getinfo(task->curl, CURLINFO_RESPONSE_CODE, &http_code);
             long long dl_now = __atomic_load_n(&task->downloaded_bytes, __ATOMIC_RELAXED);
-            curl_easy_cleanup(task->curl); task->curl = NULL;
-            int fclose_res = fclose(task->fp); task->fp = NULL;
+
+            curl_easy_cleanup(task->curl);
+            task->curl = NULL;
+            int fclose_res = fclose(task->fp);
+            task->fp = NULL;
 
             if (res == CURLE_OK && http_code >= 200 && http_code < 300 && fclose_res == 0) {
                 pthread_mutex_lock(&g_tasks_mutex);
-                task->status = TASK_COMPLETED; task->speed_kbps = 0.0;
+                task->status = TASK_COMPLETED;
+                task->speed_kbps = 0.0;
                 if (task->total_bytes == 0) task->total_bytes = dl_now;
                 __atomic_store_n(&task->downloaded_bytes, task->total_bytes, __ATOMIC_RELAXED);
+                g_active_downloads = count_active_locked();
                 pthread_mutex_unlock(&g_tasks_mutex);
                 unlink(task->meta_path);
                 time_t total_elapsed = (time(NULL) - task->start_time) - task->total_paused;
@@ -847,51 +969,67 @@ static void *download_worker(void *arg) {
                          task->id, fmt_size(task->total_bytes, sz, sizeof(sz)),
                          (long long)total_elapsed, avg);
                 ps5_notify("Download complete: %s", task->filename);
-                succeeded = 1; break;
+                succeeded = 1;
+                break;
             }
+
             if (fclose_res != 0) {
                 LOG_ERROR("TASK-%d: fclose err=%d", task->id, errno);
                 pthread_mutex_lock(&g_tasks_mutex);
                 task->status = TASK_ERROR;
+                g_active_downloads = count_active_locked();
                 pthread_mutex_unlock(&g_tasks_mutex);
                 break;
             }
+
             LOG_ERROR("TASK-%d CURL-ERR: code=%d(%s) http=%ld elapsed=%ds "
                       "errbuf='%s' downloaded=%lld",
                       task->id, (int)res, curl_easy_strerror(res),
                       http_code, req_elapsed, errbuf, dl_now);
+
             if (http_code == 416 && existing > 0) {
                 LOG_WARN("TASK-%d: 416, restarting from 0", task->id);
                 unlink(task->filepath);
-                retry_count++; continue;
+                retry_count++;
+                continue;
             }
+
             if (res == CURLE_ABORTED_BY_CALLBACK) {
                 if (task->cancel_flag) {
-                    unlink(task->filepath); unlink(task->meta_path);
+                    unlink(task->filepath);
+                    unlink(task->meta_path);
                     pthread_mutex_lock(&g_tasks_mutex);
                     task->status = TASK_CANCELLED;
                     __atomic_store_n(&task->downloaded_bytes, 0LL, __ATOMIC_RELAXED);
                     task->total_bytes = 0;
+                    g_active_downloads = count_active_locked();
                     pthread_mutex_unlock(&g_tasks_mutex);
                     LOG_INFO("TASK-%d: cancelled", task->id);
                     break;
                 }
-                if (task->pause_flag) break;   /* FIX: single mode pause */
+                if (task->pause_flag) {
+                    break;
+                }
                 continue;
             }
+
             if (res == CURLE_OPERATION_TIMEDOUT || res == CURLE_COULDNT_CONNECT ||
                 res == CURLE_GOT_NOTHING || res == CURLE_RECV_ERROR ||
-                res == CURLE_SEND_ERROR) {
+                res == CURLE_SEND_ERROR || res == CURLE_PARTIAL_FILE) {
                 retry_count++;
                 if (retry_count < MAX_RETRIES) {
+                    int wait = retry_count * 3;
                     LOG_WARN("TASK-%d: retry %d/%d after %ds",
-                             task->id, retry_count, MAX_RETRIES, retry_count * 2);
-                    sleep(retry_count * 2);
+                             task->id, retry_count, MAX_RETRIES, wait);
+                    sleep(wait);
                     continue;
                 }
             }
+
             pthread_mutex_lock(&g_tasks_mutex);
-            task->status = TASK_ERROR; task->speed_kbps = 0.0;
+            task->status = TASK_ERROR;
+            task->speed_kbps = 0.0;
+            g_active_downloads = count_active_locked();
             pthread_mutex_unlock(&g_tasks_mutex);
             ps5_notify("Download error (%d, http=%ld): %s",
                        (int)res, http_code, task->filename);
@@ -901,6 +1039,7 @@ static void *download_worker(void *arg) {
         if (task->status == TASK_COMPLETED || task->status == TASK_CANCELLED ||
             task->status == TASK_ERROR) break;
     }
+
     task->thread_running = 0;
     LOG_INFO("TASK-%d: worker ended", task->id);
     return NULL;
@@ -919,27 +1058,25 @@ static int add_download_task(const char *url, const char *filename, int parallel
         LOG_ERROR("ADD: curl_global_init failed");
         return -1;
     }
+
     pthread_mutex_lock(&g_tasks_mutex);
+
     for (int i = 0; i < g_task_count; i++) {
-        if (g_tasks[i].status == TASK_DOWNLOADING &&
+        if ((g_tasks[i].status == TASK_DOWNLOADING ||
+             g_tasks[i].status == TASK_QUEUED ||
+             g_tasks[i].status == TASK_PAUSED) &&
             strcmp(g_tasks[i].url, url) == 0) {
             LOG_INFO("ADD: duplicate in progress id=%d", g_tasks[i].id);
             pthread_mutex_unlock(&g_tasks_mutex);
             return g_tasks[i].id;
         }
     }
-    for (int i = 0; i < g_task_count; i++) {
-        if (g_tasks[i].status == TASK_COMPLETED &&
-            strcmp(g_tasks[i].url, url) == 0) {
-            LOG_INFO("ADD: already completed id=%d", g_tasks[i].id);
-            pthread_mutex_unlock(&g_tasks_mutex);
-            return g_tasks[i].id;
-        }
-    }
+
     download_task_t *t = NULL;
     for (int i = 0; i < g_task_count; i++) {
         if (g_tasks[i].status == TASK_CANCELLED && !g_tasks[i].thread_running) {
-            t = &g_tasks[i]; break;
+            t = &g_tasks[i];
+            break;
         }
     }
     if (!t) {
@@ -950,17 +1087,21 @@ static int add_download_task(const char *url, const char *filename, int parallel
         }
         t = &g_tasks[g_task_count++];
     }
+
     memset(t, 0, sizeof(*t));
     t->id = g_next_id++;
     snprintf(t->url, sizeof(t->url), "%s", url);
+
     char safe[256];
-    if (filename && filename[0] != '\0') sanitize_filename(filename, safe, sizeof(safe));
-    else extract_filename_from_url(url, safe, sizeof(safe));
+    if (filename && filename[0] != '\0')
+        sanitize_filename(filename, safe, sizeof(safe));
+    else
+        extract_filename_from_url(url, safe, sizeof(safe));
     snprintf(t->filename, sizeof(t->filename), "%s", safe);
+
     for (int i = 0; i < g_task_count; i++) {
         if (&g_tasks[i] == t) continue;
-        if ((g_tasks[i].status == TASK_DOWNLOADING ||
-             g_tasks[i].status == TASK_PAUSED) &&
+        if (g_tasks[i].status != TASK_CANCELLED &&
             strcmp(g_tasks[i].filename, t->filename) == 0) {
             char newname[256];
             snprintf(newname, sizeof(newname), "%s.%d", t->filename, t->id);
@@ -968,12 +1109,25 @@ static int add_download_task(const char *url, const char *filename, int parallel
             break;
         }
     }
+
     snprintf(t->filepath, sizeof(t->filepath), "%s/%s", DOWNLOAD_DIR, t->filename);
     snprintf(t->meta_path, sizeof(t->meta_path), "%s.meta", t->filepath);
+
+    int active = count_active_locked();
+    if (active >= MAX_ACTIVE_DOWNLOADS) {
+        t->status = TASK_QUEUED;
+        t->thread_running = 0;
+        LOG_INFO("ADD: TASK-%d queued (active=%d >= %d)", t->id, active, MAX_ACTIVE_DOWNLOADS);
+        pthread_mutex_unlock(&g_tasks_mutex);
+        ps5_notify("Queued: %s", t->filename);
+        return t->id;
+    }
+
     t->status = TASK_DOWNLOADING;
     t->thread_running = 1;
     t->parallel = parallel;
     t->start_time = time(NULL);
+    g_active_downloads = active + 1;
     int id = t->id;
     LOG_INFO("ADD: TASK-%d parallel=%d filename=%s", id, parallel, t->filename);
     pthread_mutex_unlock(&g_tasks_mutex);
@@ -981,13 +1135,15 @@ static int add_download_task(const char *url, const char *filename, int parallel
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    pthread_attr_setstacksize(&attr, 1024 * 1024);
+    pthread_attr_setstacksize(&attr, 512 * 1024);
     int pret = pthread_create(&t->thread, &attr, download_worker, t);
     pthread_attr_destroy(&attr);
     if (pret != 0) {
         LOG_ERROR("ADD: pthread_create failed %d", pret);
         pthread_mutex_lock(&g_tasks_mutex);
-        t->status = TASK_ERROR; t->thread_running = 0;
+        t->status = TASK_ERROR;
+        t->thread_running = 0;
+        g_active_downloads = count_active_locked();
         pthread_mutex_unlock(&g_tasks_mutex);
         return -1;
     }
@@ -995,36 +1151,88 @@ static int add_download_task(const char *url, const char *filename, int parallel
     return id;
 }
 
+static void try_start_queued(void) {
+    pthread_mutex_lock(&g_tasks_mutex);
+    if (count_active_locked() >= MAX_ACTIVE_DOWNLOADS) {
+        pthread_mutex_unlock(&g_tasks_mutex);
+        return;
+    }
+    for (int i = 0; i < g_task_count; i++) {
+        download_task_t *t = &g_tasks[i];
+        if (t->status == TASK_QUEUED && !t->thread_running) {
+            t->status = TASK_DOWNLOADING;
+            t->thread_running = 1;
+            t->start_time = time(NULL);
+            t->pause_flag = 0;
+            t->cancel_flag = 0;
+            g_active_downloads = count_active_locked();
+            pthread_mutex_unlock(&g_tasks_mutex);
+
+            pthread_attr_t attr;
+            pthread_attr_init(&attr);
+            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+            pthread_attr_setstacksize(&attr, 512 * 1024);
+            int pret = pthread_create(&t->thread, &attr, download_worker, t);
+            pthread_attr_destroy(&attr);
+            if (pret != 0) {
+                pthread_mutex_lock(&g_tasks_mutex);
+                t->status = TASK_ERROR;
+                t->thread_running = 0;
+                g_active_downloads = count_active_locked();
+                pthread_mutex_unlock(&g_tasks_mutex);
+            } else {
+                ps5_notify("Started from queue: %s", t->filename);
+            }
+            return;
+        }
+    }
+    pthread_mutex_unlock(&g_tasks_mutex);
+}
+
 static void handle_action(int id, const char *cmd) {
     pthread_mutex_lock(&g_tasks_mutex);
     download_task_t *t = find_task_locked(id);
     if (!t) {
         LOG_WARN("ACTION: id=%d not found cmd=%s", id, cmd);
-        pthread_mutex_unlock(&g_tasks_mutex); return;
+        pthread_mutex_unlock(&g_tasks_mutex);
+        return;
     }
     LOG_INFO("ACTION: TASK-%d cmd=%s current=%s", id, cmd, status_str(t->status));
+
     if (strcmp(cmd, "pause") == 0) {
-        if (t->status == TASK_DOWNLOADING) t->pause_flag = 1;
+        if (t->status == TASK_DOWNLOADING)
+            t->pause_flag = 1;
     } else if (strcmp(cmd, "resume") == 0) {
-        if (t->status == TASK_PAUSED || t->status == TASK_ERROR) {
+        if (t->status == TASK_PAUSED || t->status == TASK_ERROR || t->status == TASK_QUEUED) {
             if (t->pause_start) {
                 t->total_paused += (long long)(time(NULL) - t->pause_start);
                 t->pause_start = 0;
             }
-            t->pause_flag = 0; t->cancel_flag = 0;
-            if (!t->thread_running) {
-                t->status = TASK_DOWNLOADING; t->thread_running = 1;
+            t->pause_flag = 0;
+            t->cancel_flag = 0;
+
+            int active = count_active_locked();
+            if (active >= MAX_ACTIVE_DOWNLOADS && t->status != TASK_DOWNLOADING) {
+                t->status = TASK_QUEUED;
+                LOG_INFO("ACTION: TASK-%d re-queued (limit)", id);
+            } else if (!t->thread_running) {
+                t->status = TASK_DOWNLOADING;
+                t->thread_running = 1;
                 pthread_attr_t attr;
                 pthread_attr_init(&attr);
                 pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-                pthread_attr_setstacksize(&attr, 1024 * 1024);
+                pthread_attr_setstacksize(&attr, 512 * 1024);
                 int pret = pthread_create(&t->thread, &attr, download_worker, t);
                 pthread_attr_destroy(&attr);
                 if (pret != 0) {
                     LOG_ERROR("RESUME: TASK-%d pthread_create failed %d", id, pret);
-                    t->status = TASK_ERROR; t->thread_running = 0;
+                    t->status = TASK_ERROR;
+                    t->thread_running = 0;
                 }
-            } else t->status = TASK_DOWNLOADING;
+            } else {
+                t->status = TASK_DOWNLOADING;
+            }
+            g_active_downloads = count_active_locked();
         }
     } else if (strcmp(cmd, "cancel") == 0) {
         if (t->status == TASK_COMPLETED) {
@@ -1033,17 +1241,23 @@ static void handle_action(int id, const char *cmd) {
             t->total_bytes = 0;
             LOG_INFO("ACTION: TASK-%d removed (file kept)", id);
         } else if (t->status == TASK_ERROR || t->status == TASK_CANCELLED ||
-                   t->status == TASK_PAUSED) {
-            unlink(t->filepath); unlink(t->meta_path);
+                   t->status == TASK_PAUSED || t->status == TASK_QUEUED) {
+            unlink(t->filepath);
+            unlink(t->meta_path);
             t->status = TASK_CANCELLED;
             __atomic_store_n(&t->downloaded_bytes, 0LL, __ATOMIC_RELAXED);
             t->total_bytes = 0;
             LOG_INFO("ACTION: TASK-%d cancelled, file deleted", id);
         } else {
-            t->cancel_flag = 1; t->pause_flag = 0;
+            t->cancel_flag = 1;
+            t->pause_flag = 0;
+            __atomic_store_n(&t->force_cancel_chunks, 1, __ATOMIC_RELAXED);
         }
+        g_active_downloads = count_active_locked();
     }
     pthread_mutex_unlock(&g_tasks_mutex);
+
+    try_start_queued();
 }
 
 /* ------------------------------------------------------------------ */
@@ -1057,15 +1271,23 @@ static void build_status_json(char *buf, size_t bufsize) {
     for (int i = 0; i < g_task_count; i++) {
         download_task_t *t = &g_tasks[i];
         if (t->status == TASK_CANCELLED) continue;
-        char esc[512]; json_escape(t->filename, esc, sizeof(esc));
+        char esc[512];
+        json_escape(t->filename, esc, sizeof(esc));
         long long dl_bytes = __atomic_load_n(&t->downloaded_bytes, __ATOMIC_RELAXED);
         double pct = t->total_bytes > 0 ? 100.0 * (double)dl_bytes / (double)t->total_bytes : 0.0;
+
+        double eta = 0.0;
+        if (t->status == TASK_DOWNLOADING && t->speed_kbps > 1.0 && t->total_bytes > dl_bytes) {
+            double remain_kb = (t->total_bytes - dl_bytes) / 1024.0;
+            eta = remain_kb / t->speed_kbps;
+        }
+
         off += snprintf(buf + off, bufsize - off,
             "%s{\"id\":%d,\"filename\":\"%s\",\"status\":\"%s\","
             "\"downloaded_bytes\":%lld,\"total_bytes\":%lld,"
-            "\"percentage\":%.1f,\"speed_kbps\":%.1f}",
+            "\"percentage\":%.1f,\"speed_kbps\":%.1f,\"eta_sec\":%.0f}",
             first ? "" : ",", t->id, esc, status_str(t->status),
-            dl_bytes, t->total_bytes, pct, t->speed_kbps);
+            dl_bytes, t->total_bytes, pct, t->speed_kbps, eta);
         first = 0;
     }
     off += snprintf(buf + off, bufsize - off, "]");
@@ -1073,7 +1295,7 @@ static void build_status_json(char *buf, size_t bufsize) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Web UI with Export                                                  */
+/* Web UI with Export + ETA + FIXED select (no 6, no 8)                */
 /* ------------------------------------------------------------------ */
 static const char WEB_UI[] =
 "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>"
@@ -1111,12 +1333,13 @@ static const char WEB_UI[] =
 ".status.completed{color:var(--ok)}"
 ".status.paused{color:var(--warn)}"
 ".status.error{color:var(--err)}"
+".status.queued{color:#a371f7}"
 ".progress{height:8px;background:#21262d;border-radius:4px;overflow:hidden;"
 "margin-bottom:6px}"
 ".bar{height:100%;background:linear-gradient(90deg,var(--accent),#58a6ff);"
 "border-radius:4px;transition:width .3s ease}"
 ".meta{display:flex;justify-content:space-between;font-size:.8rem;"
-"color:var(--muted);margin-bottom:8px}"
+"color:var(--muted);margin-bottom:8px;flex-wrap:wrap;gap:4px}"
 ".btns{display:flex;gap:8px;flex-wrap:wrap}"
 ".btn{width:auto;flex:1;padding:8px 10px;font-size:.85rem;"
 "border-radius:6px;min-width:80px}"
@@ -1198,14 +1421,14 @@ static const char WEB_UI[] =
 "<div class='export-menu'>"
 "<button class='export-btn' onclick='toggleExportMenu()'>Export</button>"
 "<div id='export-dropdown' class='export-dropdown' style='display:none'>"
-"<button onclick='exportLog(&quot;ERROR&quot;)'>Errors only</button>"
-"<button onclick='exportLog(&quot;WARN&quot;)'>Warnings only</button>"
-"<button onclick='exportLog(&quot;INFO&quot;)'>Info only</button>"
-"<button onclick='exportLog(&quot;DEBUG&quot;)'>Debug only</button>"
+"<button onclick='exportLog(\"ERROR\")'>Errors only</button>"
+"<button onclick='exportLog(\"WARN\")'>Warnings only</button>"
+"<button onclick='exportLog(\"INFO\")'>Info only</button>"
+"<button onclick='exportLog(\"DEBUG\")'>Debug only</button>"
 "<hr>"
-"<button onclick='exportLog(&quot;ERROR,WARN&quot;)'>Errors + Warnings</button>"
-"<button onclick='exportLog(&quot;CURRENT&quot;)'>Current filter</button>"
-"<button onclick='exportLog(&quot;ALL&quot;)'>All logs</button>"
+"<button onclick='exportLog(\"ERROR,WARN\")'>Errors + Warnings</button>"
+"<button onclick='exportLog(\"CURRENT\")'>Current filter</button>"
+"<button onclick='exportLog(\"ALL\")'>All logs</button>"
 "</div>"
 "</div>"
 "</div>"
@@ -1247,16 +1470,19 @@ static const char WEB_UI[] =
 "function escHtml(s){"
 "return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')"
 "}"
+"function detectLevel(line){"
+"if(line.includes('] ERR ')||line.includes(' ERR '))return 'ERROR';"
+"if(line.includes('] WRN ')||line.includes(' WRN '))return 'WARN';"
+"if(line.includes('] DBG ')||line.includes(' DBG '))return 'DEBUG';"
+"return 'INFO';"
+"}"
 "function renderLog(text){"
 "const c=document.getElementById('log-content');"
 "const autoScroll=c.scrollHeight-c.scrollTop-c.clientHeight<80;"
 "const lines=text.split('\\n').filter(l=>l.trim());"
 "let html='';let count=0;"
 "for(const line of lines){"
-"let level='INFO';"
-"if(line.includes('] ERR '))level='ERROR';"
-"else if(line.includes('] WRN '))level='WARN';"
-"else if(line.includes('] DBG '))level='DEBUG';"
+"const level=detectLevel(line);"
 "if(!logFilters[level])continue;"
 "const cls=level==='ERROR'?'log-err':level==='WARN'?'log-warn':"
 "level==='DEBUG'?'log-dbg':'log-info';"
@@ -1285,33 +1511,14 @@ static const char WEB_UI[] =
 "if(!logLastText){toggleExportMenu();return}"
 "const lines=logLastText.split('\\n').filter(l=>l.trim());"
 "let filtered=lines;"
-"if(mode==='ALL'){"
-"/* keep all */"
-"}else if(mode==='CURRENT'){"
-"filtered=lines.filter(line=>{"
-"let level='INFO';"
-"if(line.includes('] ERR '))level='ERROR';"
-"else if(line.includes('] WRN '))level='WARN';"
-"else if(line.includes('] DBG '))level='DEBUG';"
-"return logFilters[level]"
-"})"
+"if(mode==='ALL'){}"
+"else if(mode==='CURRENT'){"
+"filtered=lines.filter(line=>logFilters[detectLevel(line)])"
 "}else if(mode.includes(',')){"
 "const levels=mode.split(',');"
-"filtered=lines.filter(line=>{"
-"let level='INFO';"
-"if(line.includes('] ERR '))level='ERROR';"
-"else if(line.includes('] WRN '))level='WARN';"
-"else if(line.includes('] DBG '))level='DEBUG';"
-"return levels.includes(level)"
-"})"
+"filtered=lines.filter(line=>levels.includes(detectLevel(line)))"
 "}else{"
-"filtered=lines.filter(line=>{"
-"let level='INFO';"
-"if(line.includes('] ERR '))level='ERROR';"
-"else if(line.includes('] WRN '))level='WARN';"
-"else if(line.includes('] DBG '))level='DEBUG';"
-"return level===mode"
-"})"
+"filtered=lines.filter(line=>detectLevel(line)===mode)"
 "}"
 "if(!filtered.length){toggleExportMenu();return}"
 "try{"
@@ -1352,6 +1559,12 @@ static const char WEB_UI[] =
 "function fmt(b){if(!b)return '0 B';const k=1024,s=['B','KB','MB','GB','TB'];"
 "const i=Math.floor(Math.log(b)/Math.log(k));"
 "return (b/Math.pow(k,i)).toFixed(1)+' '+s[i]}"
+"function fmtEta(sec){"
+"if(!sec||sec<=0)return '';"
+"if(sec<60)return Math.round(sec)+'s';"
+"if(sec<3600)return Math.floor(sec/60)+'m '+Math.round(sec%60)+'s';"
+"return Math.floor(sec/3600)+'h '+Math.floor((sec%3600)/60)+'m'"
+"}"
 "function poll(){"
 "fetch('/api/status').then(r=>r.json()).then(tasks=>{"
 "const el=document.getElementById('tasks');"
@@ -1361,28 +1574,29 @@ static const char WEB_UI[] =
 "const p=t.percentage||0;"
 "const sp=t.speed_kbps>1024?(t.speed_kbps/1024).toFixed(1)+' MB/s':"
 "t.speed_kbps.toFixed(0)+' KB/s';"
+"const eta=t.status==='downloading'?fmtEta(t.eta_sec):'';"
 "let b='';"
 "if(t.status==='downloading')b=`<button class='btn pause'"
-" onclick='action(${t.id}, &quot;pause&quot;)'>Pause</button>"
-"<button class='btn cancel' onclick='action(${t.id}, &quot;cancel&quot;)'>"
+" onclick='action(${t.id}, \"pause\")'>Pause</button>"
+"<button class='btn cancel' onclick='action(${t.id}, \"cancel\")'>"
 "Cancel</button>`;"
-"else if(t.status==='paused')b=`<button class='btn resume'"
-" onclick='action(${t.id}, &quot;resume&quot;)'>Resume</button>"
-"<button class='btn cancel' onclick='action(${t.id}, &quot;cancel&quot;)'>"
+"else if(t.status==='paused'||t.status==='queued')b=`<button class='btn resume'"
+" onclick='action(${t.id}, \"resume\")'>Resume</button>"
+"<button class='btn cancel' onclick='action(${t.id}, \"cancel\")'>"
 "Cancel</button>`;"
 "else if(t.status==='error')b=`<button class='btn resume'"
-" onclick='action(${t.id}, &quot;resume&quot;)'>Retry</button>"
-"<button class='btn cancel' onclick='action(${t.id}, &quot;cancel&quot;)'>"
+" onclick='action(${t.id}, \"resume\")'>Retry</button>"
+"<button class='btn cancel' onclick='action(${t.id}, \"cancel\")'>"
 "Remove</button>`;"
 "else b=`<button class='btn cancel'"
-" onclick='action(${t.id}, &quot;cancel&quot;)'>Remove</button>`;"
+" onclick='action(${t.id}, \"cancel\")'>Remove</button>`;"
 "return `<div class='task'><div class='task-head'>"
 "<span class='fname'>${t.filename}</span>"
 "<span class='status ${t.status}'>${t.status}</span></div>"
 "<div class='progress'><div class='bar' style='width:${p}%'></div></div>"
 "<div class='meta'><span>${fmt(t.downloaded_bytes)} / "
 "${fmt(t.total_bytes)}</span>"
-"<span>${t.status==='downloading'?sp:''}</span></div>"
+"<span>${t.status==='downloading'?sp+(eta?' · ETA '+eta:''):''}</span></div>"
 "<div class='btns'>${b}</div></div>`"
 "}).join('')"
 "}).catch(()=>{})"
@@ -1472,9 +1686,9 @@ static void handle_log_tail(int fd, const char *params) {
     }
     fseek(lf, 0, SEEK_END);
     long fsize = ftell(lf);
-    long read_size = (long)lines * 200;
+    long read_size = (long)lines * 220;
     if (read_size > fsize) read_size = fsize;
-    if (read_size > 500000) read_size = 500000;
+    if (read_size > 600000) read_size = 600000;
     long start = fsize - read_size;
     if (start < 0) start = 0;
     fseek(lf, start, SEEK_SET);
@@ -1529,8 +1743,9 @@ static ssize_t recv_full(int fd, char *buf, size_t bufsize) {
             long long clen = atoll(cl + 15);
             size_t header_len = (size_t)(end - buf) + 4;
             if ((ssize_t)(header_len + (size_t)clen) <= total) return total;
+            if (time(NULL) - start > 8) break;
         }
-        if (time(NULL) - start > 5) break;
+        if (time(NULL) - start > 6) break;
     }
     return total;
 }
@@ -1539,7 +1754,7 @@ static void *connection_thread(void *arg) {
     if (!arg) return NULL;
     int fd = *(int *)arg;
     free(arg);
-    struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
+    struct timeval tv = { .tv_sec = 6, .tv_usec = 0 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     char *req = malloc(16384);
     if (!req) { close(fd); return NULL; }
@@ -1597,8 +1812,13 @@ static void *connection_thread(void *arg) {
 /* ------------------------------------------------------------------ */
 static void get_local_ips(char *out, size_t out_size) {
     struct ifaddrs *ifaddr = NULL;
-    if (getifaddrs(&ifaddr) == -1) { snprintf(out, out_size, "unknown"); return; }
-    out[0] = '\0'; size_t pos = 0; int count = 0;
+    if (getifaddrs(&ifaddr) == -1) {
+        snprintf(out, out_size, "unknown");
+        return;
+    }
+    out[0] = '\0';
+    size_t pos = 0;
+    int count = 0;
     for (struct ifaddrs *ifa = ifaddr; ifa; ifa = ifa->ifa_next) {
         if (!ifa->ifa_addr) continue;
         if (ifa->ifa_addr->sa_family != AF_INET) continue;
@@ -1620,7 +1840,10 @@ static void get_local_ips(char *out, size_t out_size) {
 
 static int setup_listen_socket(void) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) { LOG_ERROR("SOCK: socket err=%d", errno); return -1; }
+    if (fd < 0) {
+        LOG_ERROR("SOCK: socket err=%d", errno);
+        return -1;
+    }
     int opt = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
     struct sockaddr_in addr;
@@ -1630,18 +1853,20 @@ static int setup_listen_socket(void) {
     addr.sin_port = htons(HTTP_PORT);
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         LOG_ERROR("SOCK: bind err=%d", errno);
-        close(fd); return -1;
+        close(fd);
+        return -1;
     }
     if (listen(fd, 16) < 0) {
         LOG_ERROR("SOCK: listen err=%d", errno);
-        close(fd); return -1;
+        close(fd);
+        return -1;
     }
     return fd;
 }
 
 static void log_status(void) {
     pthread_mutex_lock(&g_tasks_mutex);
-    int active = 0, paused = 0, completed = 0, error = 0;
+    int active = 0, paused = 0, completed = 0, error = 0, queued = 0;
     for (int i = 0; i < g_task_count; i++) {
         download_task_t *t = &g_tasks[i];
         if (t->status == TASK_DOWNLOADING) {
@@ -1655,12 +1880,37 @@ static void log_status(void) {
         } else if (t->status == TASK_PAUSED) paused++;
         else if (t->status == TASK_COMPLETED) completed++;
         else if (t->status == TASK_ERROR) error++;
+        else if (t->status == TASK_QUEUED) queued++;
     }
-    if (active > 0 || paused > 0 || error > 0) {
-        LOG_INFO("STATUS: active=%d paused=%d completed=%d error=%d",
-                 active, paused, completed, error);
+    if (active > 0 || paused > 0 || error > 0 || queued > 0) {
+        LOG_INFO("STATUS: active=%d queued=%d paused=%d completed=%d error=%d",
+                 active, queued, paused, completed, error);
     }
     pthread_mutex_unlock(&g_tasks_mutex);
+}
+
+static void cleanup_orphaned_meta(void) {
+    DIR *d = opendir(DOWNLOAD_DIR);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        size_t len = strlen(de->d_name);
+        if (len > 5 && strcmp(de->d_name + len - 5, ".meta") == 0) {
+            char meta_full[600];
+            snprintf(meta_full, sizeof(meta_full), "%s/%s", DOWNLOAD_DIR, de->d_name);
+            char data_name[512];
+            snprintf(data_name, sizeof(data_name), "%s", de->d_name);
+            data_name[len - 5] = '\0';
+            char data_full[600];
+            snprintf(data_full, sizeof(data_full), "%s/%s", DOWNLOAD_DIR, data_name);
+            struct stat st;
+            if (stat(data_full, &st) != 0) {
+                unlink(meta_full);
+                LOG_INFO("CLEANUP: removed orphaned meta %s", de->d_name);
+            }
+        }
+    }
+    closedir(d);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1669,12 +1919,15 @@ static void log_status(void) {
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     LOG_INFO("==================");
-    LOG_INFO("DLM START pid=%d", getpid());
-    LOG_INFO("CONFIG: PORT=%d MAX_TASKS=%d MAX_PARALLEL=%d PARALLEL_THRESHOLD=%lld",
-             HTTP_PORT, MAX_TASKS, MAX_PARALLEL, PARALLEL_THRESHOLD);
+    LOG_INFO("DLM START (final) pid=%d", getpid());
+    LOG_INFO("CONFIG: PORT=%d MAX_TASKS=%d MAX_PARALLEL=%d MAX_ACTIVE=%d "
+             "PARALLEL_THRESHOLD=%lld",
+             HTTP_PORT, MAX_TASKS, MAX_PARALLEL, MAX_ACTIVE_DOWNLOADS, PARALLEL_THRESHOLD);
 
     if (mkdir(DOWNLOAD_DIR, 0755) != 0 && errno != EEXIST)
         LOG_ERROR("INIT: mkdir err=%d", errno);
+
+    cleanup_orphaned_meta();
 
     char ips[256] = {0};
     get_local_ips(ips, sizeof(ips));
@@ -1704,7 +1957,10 @@ int main(void) {
         struct pollfd pfd = { .fd = listen_fd, .events = POLLIN, .revents = 0 };
         int pret = poll(&pfd, 1, 5000);
         if (pret == 0) {
-            if (loop_count % 12 == 0) log_status();
+            if (loop_count % 12 == 0) {
+                log_status();
+                try_start_queued();
+            }
             continue;
         }
         if (pret < 0) {
@@ -1725,11 +1981,15 @@ int main(void) {
                 LOG_WARN("SOCK: accept err=%d count=%d", e, accept_err_count);
             if (accept_err_count >= 3) {
                 LOG_WARN("SOCK: recreating after %d errors", accept_err_count);
-                close(listen_fd); listen_fd = -1;
+                close(listen_fd);
+                listen_fd = -1;
                 sleep(1);
                 listen_fd = setup_listen_socket();
                 if (listen_fd < 0) LOG_ERROR("SOCK: recreate failed");
-                else { LOG_INFO("SOCK: recreated fd=%d", listen_fd); accept_err_count = 0; }
+                else {
+                    LOG_INFO("SOCK: recreated fd=%d", listen_fd);
+                    accept_err_count = 0;
+                }
             } else usleep(100000);
             continue;
         }
@@ -1740,13 +2000,14 @@ int main(void) {
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-        pthread_attr_setstacksize(&attr, 1024 * 1024);
+        pthread_attr_setstacksize(&attr, 384 * 1024);
         pthread_t t;
         int pret2 = pthread_create(&t, &attr, connection_thread, pfd_ptr);
         pthread_attr_destroy(&attr);
         if (pret2 != 0) {
             LOG_ERROR("SOCK: connection pthread failed %d", pret2);
-            free(pfd_ptr); close(client_fd);
+            free(pfd_ptr);
+            close(client_fd);
         }
     }
 }
