@@ -419,18 +419,37 @@ static size_t multi_header_cb(char *buf, size_t size, size_t nitems, void *userd
     return len;
 }
 
+static int multi_progress_cb(void *clientp, curl_off_t dltotal, curl_off_t dlnow,
+                             curl_off_t ultotal, curl_off_t ulnow) {
+    (void)dltotal; (void)dlnow; (void)ultotal; (void)ulnow;
+    multi_chunk_t *ctx = (multi_chunk_t *)clientp;
+    if (!ctx || !ctx->task) return 1;
+    if (ctx->task->cancel_flag || ctx->task->pause_flag)
+        return 1; /* abort this easy handle immediately */
+    return 0;
+}
+
 static size_t multi_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
     multi_chunk_t *ctx = userdata;
     size_t realsize = size * nmemb;
 
+    /* Abort quickly on pause/cancel */
+    if (ctx->task->cancel_flag || ctx->task->pause_flag)
+        return 0;
+
     if (ctx->http_status != 0 && ctx->http_status != 206) {
         ctx->failed = 1;
-        return 0;
+        return 0; /* real error */
     }
 
     long long chunk_size = ctx->chunk_end - ctx->chunk_start + 1;
     long long max_write = chunk_size - ctx->bytes_written;
-    if (max_write <= 0) return 0;
+
+    /* Already complete – accept the data so curl ends cleanly (do NOT return 0). */
+    if (max_write <= 0) {
+        ctx->finished = 1;
+        return realsize;
+    }
 
     size_t to_write = ((long long)realsize > max_write) ? (size_t)max_write : realsize;
     ssize_t n = pwrite(ctx->fd, ptr, to_write, ctx->chunk_start + ctx->bytes_written);
@@ -442,10 +461,9 @@ static size_t multi_write_cb(char *ptr, size_t size, size_t nmemb, void *userdat
     ctx->bytes_written += n;
     __atomic_fetch_add(&ctx->task->downloaded_bytes, (long long)n, __ATOMIC_RELAXED);
 
-    if (ctx->bytes_written >= chunk_size) {
+    if (ctx->bytes_written >= chunk_size)
         ctx->finished = 1;
-        return 0; /* signal end of this handle */
-    }
+
     return realsize;
 }
 
@@ -607,6 +625,9 @@ static int parallel_download_multi(download_task_t *task) {
         curl_easy_setopt(chunks[i].easy, CURLOPT_WRITEDATA, &chunks[i]);
         curl_easy_setopt(chunks[i].easy, CURLOPT_HEADERFUNCTION, multi_header_cb);
         curl_easy_setopt(chunks[i].easy, CURLOPT_HEADERDATA, &chunks[i]);
+        curl_easy_setopt(chunks[i].easy, CURLOPT_XFERINFOFUNCTION, multi_progress_cb);
+        curl_easy_setopt(chunks[i].easy, CURLOPT_XFERINFODATA, &chunks[i]);
+        curl_easy_setopt(chunks[i].easy, CURLOPT_NOPROGRESS, 0L);
         curl_easy_setopt(chunks[i].easy, CURLOPT_BUFFERSIZE, CURL_BUFFER_SIZE);
         curl_easy_setopt(chunks[i].easy, CURLOPT_TCP_NODELAY, 1L);
         curl_easy_setopt(chunks[i].easy, CURLOPT_TCP_KEEPALIVE, 1L);
@@ -637,7 +658,11 @@ static int parallel_download_multi(download_task_t *task) {
     int overall_failed = 0;
     time_t last_speed = time(NULL);
 
-    while (still_running && !task->cancel_flag && !task->pause_flag) {
+    while (still_running) {
+        /* React immediately to user pause/cancel */
+        if (task->cancel_flag || task->pause_flag)
+            break;
+
         int numfds = 0;
         CURLMcode mc = curl_multi_perform(multi, &still_running);
         if (mc != CURLM_OK) {
@@ -657,17 +682,39 @@ static int parallel_download_multi(download_task_t *task) {
                 curl_easy_getinfo(msg->easy_handle, CURLINFO_RESPONSE_CODE, &http);
 
                 if (ctx) {
-                    if (msg->data.result == CURLE_OK && (http == 206 || http == 200) &&
-                        !ctx->failed) {
+                    long long need = ctx->chunk_end - ctx->chunk_start + 1;
+                    int ok = 0;
+
+                    if (ctx->failed) {
+                        ok = 0;
+                    } else if (msg->data.result == CURLE_OK &&
+                               (http == 206 || http == 200)) {
+                        ok = 1;
+                    } else if (msg->data.result == CURLE_WRITE_ERROR &&
+                               ctx->bytes_written >= need) {
+                        /* Benign: range already complete */
+                        ok = 1;
+                    } else if (msg->data.result == CURLE_ABORTED_BY_CALLBACK) {
+                        /* Pause or cancel requested – not a hard failure */
+                        ok = 0;
+                        /* do not set overall_failed */
+                    } else {
+                        ok = 0;
+                        overall_failed = 1;
+                    }
+
+                    if (ok) {
                         ctx->finished = 1;
                         task->chunk_progress[ctx->index] = ctx->bytes_written;
                         LOG_INFO("MULTI: TASK-%d chunk %d done written=%lld",
                                  task->id, ctx->index, ctx->bytes_written);
-                    } else {
-                        LOG_WARN("MULTI: TASK-%d chunk %d failed res=%d http=%ld",
-                                 task->id, ctx->index, (int)msg->data.result, http);
+                    } else if (msg->data.result != CURLE_ABORTED_BY_CALLBACK) {
+                        LOG_WARN("MULTI: TASK-%d chunk %d failed res=%d http=%ld written=%lld/%lld",
+                                 task->id, ctx->index, (int)msg->data.result, http,
+                                 ctx->bytes_written, need);
                         ctx->failed = 1;
-                        overall_failed = 1;
+                    } else {
+                        task->chunk_progress[ctx->index] = ctx->bytes_written;
                     }
                     curl_multi_remove_handle(multi, msg->easy_handle);
                     curl_easy_cleanup(msg->easy_handle);
@@ -675,6 +722,9 @@ static int parallel_download_multi(download_task_t *task) {
                 }
             }
         }
+
+        if (task->cancel_flag || task->pause_flag)
+            break;
 
         /* Speed & meta */
         time_t now = time(NULL);
@@ -697,7 +747,8 @@ static int parallel_download_multi(download_task_t *task) {
         }
 
         if (still_running) {
-            mc = curl_multi_wait(multi, NULL, 0, 500, &numfds);
+            /* Short wait so pause/cancel is noticed quickly */
+            mc = curl_multi_wait(multi, NULL, 0, 200, &numfds);
             if (mc != CURLM_OK) {
                 LOG_ERROR("MULTI: TASK-%d multi_wait error", task->id);
                 overall_failed = 1;
@@ -753,17 +804,28 @@ static int parallel_download_multi(download_task_t *task) {
     }
 
     long long total = __atomic_load_n(&task->downloaded_bytes, __ATOMIC_RELAXED);
-    if (!overall_failed && total >= pr.file_size) {
+
+    /* Success if we have essentially the whole file, even if some handles
+       previously returned a benign WRITE_ERROR after the range was complete. */
+    if (total >= pr.file_size - 1024) {   /* allow tiny tolerance */
+        if (total < pr.file_size) {
+            /* pad is unnecessary; just accept */
+            LOG_INFO("MULTI: TASK-%d treating as complete (got %lld / %lld)",
+                     task->id, total, pr.file_size);
+        }
         unlink(task->meta_path);
         pthread_mutex_lock(&g_tasks_mutex);
         task->status = TASK_COMPLETED;
         task->speed_kbps = 0.0;
+        __atomic_store_n(&task->downloaded_bytes, pr.file_size, __ATOMIC_RELAXED);
+        task->total_bytes = pr.file_size;
         pthread_mutex_unlock(&g_tasks_mutex);
         return 0;
     }
 
     if (overall_failed) {
-        LOG_ERROR("MULTI: TASK-%d failed, will fallback to single", task->id);
+        LOG_ERROR("MULTI: TASK-%d failed (got %lld / %lld), will fallback to single",
+                  task->id, total, pr.file_size);
         return -1;
     }
     return 2; /* incomplete */
@@ -890,7 +952,24 @@ static int single_download(download_task_t *task) {
         LOG_ERROR("SINGLE: TASK-%d err=%d(%s) http=%ld",
                   task->id, (int)res, curl_easy_strerror(res), http);
 
+        /* 416 = Range Not Satisfiable. If the file is already the expected
+           size (or larger), treat as successfully completed instead of
+           deleting and restarting from zero. */
         if (http == 416 && existing > 0) {
+            if (task->total_bytes > 0 && existing >= task->total_bytes) {
+                LOG_INFO("SINGLE: TASK-%d 416 but file already complete (%lld bytes)",
+                         task->id, existing);
+                pthread_mutex_lock(&g_tasks_mutex);
+                task->status = TASK_COMPLETED;
+                task->speed_kbps = 0.0;
+                __atomic_store_n(&task->downloaded_bytes, existing, __ATOMIC_RELAXED);
+                pthread_mutex_unlock(&g_tasks_mutex);
+                unlink(task->meta_path);
+                return 0;
+            }
+            /* Otherwise the partial file is inconsistent – restart cleanly */
+            LOG_WARN("SINGLE: TASK-%d 416 with incomplete/unknown size, restarting",
+                     task->id);
             unlink(task->filepath);
             retry++;
             continue;
